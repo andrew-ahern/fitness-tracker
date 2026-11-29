@@ -524,13 +524,6 @@
     "group": "Sandwich"
   },
   {
-    "name": "Costa Coffee bacon sandwich",
-    "calories": 343,
-    "protein": 18,
-    "active": true,
-    "group": "Sandwich"
-  },
-  {
     "name": "Ufit (330ml)",
     "calories": 155,
     "protein": 25,
@@ -638,6 +631,13 @@
     "name": "Cafe Nero bacon ciabatta",
     "calories": 382,
     "protein": 21,
+    "active": true,
+    "group": "Takeaway"
+  },
+  {
+    "name": "Costa Coffee bacon sandwich",
+    "calories": 343,
+    "protein": 18,
     "active": true,
     "group": "Takeaway"
   },
