@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ft-v302';
+const CACHE_NAME = 'ft-v303';
 const APP_SHELL = [
   './index.html',
   './manifest.json',
@@ -19,7 +19,11 @@ self.addEventListener('install', event => {
       // Fetch all app shell files fresh from network, bypassing any HTTP cache
       return Promise.all(
         APP_SHELL.map(url => 
-          fetch(url, { cache: 'no-store' }).then(res => cache.put(url, res))
+          fetch(url, { cache: 'no-store' }).then(res => {
+            // Never cache an error page: fail the install so the old version stays
+            if (!res.ok) throw new Error('Failed to fetch ' + url + ': ' + res.status);
+            return cache.put(url, res);
+          })
         )
       );
     }).then(() => self.skipWaiting()) // skip waiting only after cache is populated
@@ -39,6 +43,8 @@ self.addEventListener('activate', event => {
 
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
+  // Only cache this app's own files; GitHub API calls etc. always go to the network
+  if (new URL(event.request.url).origin !== self.location.origin) return;
   // If request has cache: no-store, bypass SW cache and go to network
   if (event.request.cache === 'no-store') return;
 

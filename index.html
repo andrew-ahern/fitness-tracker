@@ -237,7 +237,10 @@
       opacity: 0;
       pointer-events: none;
       transition: opacity 0.2s, transform 0.2s;
-      white-space: nowrap;
+      white-space: normal;
+      max-width: calc(100vw - 32px);
+      width: max-content;
+      text-align: center;
       z-index: 400;
     }
     #toast.show {
@@ -572,6 +575,10 @@
         <h1>Log</h1>
         <span id="log-date" style="font-size:14px; color:var(--muted)"></span>
       </div>
+      <div id="data-banner" style="display:none; margin-bottom:0.75rem; padding:10px 12px; border:1px solid var(--warn); border-radius:var(--radius); background:var(--surface); font-size:14px; line-height:1.4;">
+        <span id="data-banner-text"></span>
+        <button id="data-banner-btn" class="btn" style="display:none; margin-top:8px;"></button>
+      </div>
 
       <!-- Log type selector -->
       <div class="log-tabs">
@@ -827,6 +834,12 @@
             <div style="font-size:13px; color:var(--muted)" id="github-import-status">Never imported</div>
           </div>
           <button class="btn" onclick="githubImport()">Import</button>
+        </div>
+        <div class="card-row">
+          <div>
+            <div style="font-weight:500">Auto-backup</div>
+            <div style="font-size:13px; color:var(--muted)" id="github-backup-status">Off — load your config</div>
+          </div>
         </div>
         <div class="card-row">
           <div>
@@ -1289,6 +1302,19 @@ function addUnsyncedId(id) {
   localStorage.setItem(UNSYNCED_KEY, JSON.stringify([...ids]));
 }
 
+function addUnsyncedIds(ids) {
+  const set = getUnsyncedIds();
+  ids.forEach(id => set.add(id));
+  localStorage.setItem(UNSYNCED_KEY, JSON.stringify([...set]));
+}
+
+function markSynced(remoteIds) {
+  /* After an export: entries now on GitHub are no longer unsynced.
+     Entries saved while the export was running stay unsynced. */
+  const kept = [...getUnsyncedIds()].filter(id => !remoteIds.has(id));
+  localStorage.setItem(UNSYNCED_KEY, JSON.stringify(kept));
+}
+
 function clearUnsyncedIds() {
   /* Called on successful GitHub export — all entries are now synced. */
   localStorage.removeItem(UNSYNCED_KEY);
@@ -1356,19 +1382,37 @@ function rebuildCombinedLibraries() {
 
 /* ── Storage: load & save ──────────────────────────────────────── */
 
+let dbLoadError = null;      // set when saved data exists but can't be used; saving is then blocked
+let dbUnreadableRaw = null;  // that unreadable data, kept so it can be downloaded
+
 function loadDB() {
-  /* Read db from localStorage. If nothing exists, start fresh.
-     If the schema version is newer in future, migration logic goes here. */
+  /* Read db from localStorage. If nothing is saved, start fresh.
+     If saved data exists but can't be read, leave it untouched and block
+     saving, so it is never overwritten by an empty database. */
+  let raw = null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      db._isNewInstall = false;
-      // Basic migration hook: if stored version < current, handle upgrades
-      if (parsed.meta && parsed.meta.version === SCHEMA_VERSION) {
-        db = parsed;
-        // Patch in any fields added in later versions that may be missing
-        // from data saved before those fields existed
+    raw = localStorage.getItem(STORAGE_KEY);
+  } catch (e) {
+    dbLoadError = 'This browser is blocking storage, so nothing can be saved.';
+    console.error('Fitness Tracker: storage unavailable', e);
+    return;
+  }
+  if (!raw) return; // first run: keep the default db
+
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (e) { parsed = null; }
+  if (!parsed || !Array.isArray(parsed.logs) || !parsed.meta || parsed.meta.version !== SCHEMA_VERSION) {
+    dbLoadError = 'Your saved data could not be read. It has been left untouched, and nothing will be saved until this is fixed.';
+    dbUnreadableRaw = raw;
+    console.error('Fitness Tracker: saved data unreadable — not overwriting it');
+    return;
+  }
+
+  const defaults = db;
+  db = parsed;
+  try {
+    // Fill in any settings missing from older saved data
+    db.settings = Object.assign(JSON.parse(JSON.stringify(defaults.settings)), parsed.settings || {});
         if (!db.libraryExercises)          db.libraryExercises = [];
         if (!db.libraryCardioActivities)   db.libraryCardioActivities = [];
         if (!db.libraryMealItems)          db.libraryMealItems = [];
@@ -1418,13 +1462,8 @@ function loadDB() {
             delete e.carbs; delete e.fat; delete e.note; delete e.approximate;
           }
         });
-      } else {
-        // Future: migrate(parsed) — for now just use defaults
-        console.warn('Fitness Tracker: schema version mismatch, using defaults');
-      }
-    }
   } catch (e) {
-    console.error('Fitness Tracker: failed to load db', e);
+    console.error('Fitness Tracker: problem upgrading saved data', e);
   }
 }
 
@@ -1441,6 +1480,8 @@ async function loadDefaultLibraries() {
       fetch(BASE + 'library_meals.json'),
       fetch(BASE + 'library_config.json'),
     ]);
+    const libSig = () => JSON.stringify([db.libraryExercises, db.libraryCardioActivities, db.libraryMealItems, db.mealGroupOrder]);
+    const before = libSig();
     const cleanLib = arr => (arr || [])
       .filter(i => i.active !== false)
       .map(({ active, editableInApp, ...rest }) => rest);
@@ -1452,8 +1493,11 @@ async function loadDefaultLibraries() {
       db.mealGroupOrder = cfg.mealGroupOrder || [];
     }
     rebuildCombinedLibraries();
-    saveDB();
-    renderAll();
+    // Re-render only if something changed: a full re-render resets open forms
+    if (libSig() !== before) {
+      saveDB();
+      renderAll();
+    }
   } catch(e) {
     // Could not fetch — use whatever is already in db.library* (SW cache or empty)
     rebuildCombinedLibraries();
@@ -1461,19 +1505,41 @@ async function loadDefaultLibraries() {
   }
 }
 
+let lastSettingsSig = null;  // detects settings changes so they can be timestamped for sync
+let lastBlockedToast = 0;
+
+function settingsSig(st) {
+  const { _updatedAt, ...rest } = st || {};
+  return JSON.stringify(rest);
+}
+
 function saveDB() {
   /* Write the entire db object to localStorage as a JSON string.
-     Called after every mutation. */
+     Called after every mutation. Returns true if saved. */
+  if (dbLoadError) {
+    if (Date.now() - lastBlockedToast > 8000) {
+      showToast('Not saved — see the warning on the Log screen', 3500);
+      lastBlockedToast = Date.now();
+    }
+    return false;
+  }
+  // Timestamp settings changes, so sync can tell which copy is newer
+  const sig = settingsSig(db.settings);
+  if (lastSettingsSig !== null && sig !== lastSettingsSig) db.settings._updatedAt = new Date().toISOString();
+  lastSettingsSig = sig;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
   } catch (e) {
-    showToast('Storage error — please export your data');
     if (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED') {
-      showToast('Local storage full — export data');
+      showToast('Local storage full — export your data', 4000);
     } else {
+      showToast('Storage error — export your data', 4000);
       console.error('Fitness Tracker: failed to save db', e);
     }
+    return false;
   }
+  scheduleAutoBackup();
+  return true;
 }
 
 
@@ -1579,7 +1645,7 @@ function exportData() {
     a.href = url;
     a.download = 'fitness-tracker-backup-' + timestamp + '.zip';
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
 
     // Record export time
     db.meta.lastExport = new Date().toISOString();
@@ -1606,65 +1672,59 @@ function toCSV(headers, rows) {
 /* ── Import ────────────────────────────────────────────────────── */
 
 function confirmDeviceImport() {
-  if (!confirm('Import from device backup? This will merge logs and overwrite settings.')) return;
+  if (!confirm('Import a backup file? This adds the entries you don\'t have on this device and replaces your settings with the ones in the file.')) return;
   document.getElementById('device-import-input').click();
 }
 
-function importData(event) {
-  /* Read a fitness-tracker-backup.json file and restore the database.
-     Warns the user before overwriting existing data. */
-  const file = event.target.files[0];
+async function readBackupFile(file) {
+  /* Return the backup JSON text from a .json file, or from the
+     fitness-tracker-backup.json inside an exported .zip. */
+  if (file.name.toLowerCase().endsWith('.zip')) {
+    const zip = await JSZip.loadAsync(file);
+    const entry = Object.values(zip.files).find(f => !f.dir && /(^|\/)fitness-tracker-backup\.json$/.test(f.name));
+    if (!entry) throw new Error('no fitness-tracker-backup.json in the zip');
+    return entry.async('string');
+  }
+  return file.text();
+}
+
+async function importData(event) {
+  /* Merge a backup file into the current data. Never deletes or replaces entries. */
+  const input = event.target;
+  const file = input.files[0];
   if (!file) return;
-
-  // File type check
-  const fileName = file.name.toLowerCase();
-  if (!fileName.endsWith('.zip') && !fileName.endsWith('.json')) {
-    showToast('Invalid file type — select a .zip or .json backup');
-    event.target.value = '';
-    return;
-  }
-
-  if (db.logs.length > 0) {
-    const ok = confirm(
-      'This will replace ALL your current data with the imported backup.\n\nAre you sure?'
-    );
-    if (!ok) { event.target.value = ''; return; }
-  }
-
-  const reader = new FileReader();
-  reader.onload = e => {
-    try {
-      let imported;
-      try {
-        imported = JSON.parse(e.target.result);
-      } catch(e) {
-        showToast('File is corrupted or unreadable');
-        event.target.value = '';
-        return;
-      }
-      // Structure check
-      if (!imported || !Array.isArray(imported.logs)) {
-        showToast('Invalid backup — not a Fitness Tracker backup file');
-        event.target.value = '';
-        return;
-      }
-      db = imported;
-      // Ensure new keys exist (backward compat with old backups)
-      if (!db.libraryExercises)          db.libraryExercises = [];
-      if (!db.libraryCardioActivities)   db.libraryCardioActivities = [];
-      if (!db.libraryMealItems)          db.libraryMealItems = [];
-      rebuildCombinedLibraries();
-      saveDB();
-      loadDB();
-      rebuildCombinedLibraries();
-      renderAll();
-      showToast('Import successful ✓');
-    } catch (err) {
-      showToast('Import failed: ' + err.message);
+  try {
+    const fileName = file.name.toLowerCase();
+    if (!fileName.endsWith('.zip') && !fileName.endsWith('.json')) {
+      showToast('Select a .zip or .json backup');
+      return;
     }
-    event.target.value = ''; // reset file input
-  };
-  reader.readAsText(file);
+    let imported;
+    try {
+      imported = JSON.parse(await readBackupFile(file));
+    } catch (e) {
+      showToast('Could not read the file: ' + e.message, 4000);
+      return;
+    }
+    // A device backup is { logs: [...], settings: {...} }; the GitHub backup file is [...]
+    const logs = Array.isArray(imported) ? imported : (imported && Array.isArray(imported.logs) ? imported.logs : null);
+    if (!logs) { showToast('Not a Fitness Tracker backup file'); return; }
+
+    const localIds = new Set(db.logs.map(e => e.id));
+    const added = logs.filter(e => e && e.id != null && !localIds.has(e.id));
+    db.logs = [...db.logs, ...added].sort((a, b) => a.id - b.id);
+    if (!Array.isArray(imported) && imported.settings && typeof imported.settings === 'object') {
+      db.settings = { ...db.settings, ...imported.settings, _updatedAt: new Date().toISOString() };
+    }
+    rebuildCombinedLibraries();
+    if (!saveDB()) return;
+    renderAll();
+    showToast('Import complete ✓ (' + added.length + ' new entr' + (added.length === 1 ? 'y' : 'ies') + ')');
+  } catch (err) {
+    showToast('Import failed: ' + err.message, 4000);
+  } finally {
+    input.value = ''; // reset file input
+  }
 }
 
 
@@ -2081,8 +2141,8 @@ function renderHistory() {
       });
       let opts = '<option value="">All exercises</option>';
       keys.forEach(g => {
-        const items = grouped[g].map(n => `<option value="${n}" ${n === currentVal ? 'selected' : ''}>${n}</option>`).join('');
-        if (g) opts += `<optgroup label="${g}">${items}</optgroup>`;
+        const items = grouped[g].map(n => `<option value="${escapeHTML(n)}" ${n === currentVal ? 'selected' : ''}>${escapeHTML(n)}</option>`).join('');
+        if (g) opts += `<optgroup label="${escapeHTML(g)}">${items}</optgroup>`;
         else opts += items;
       });
       exFilterEl.innerHTML = opts;
@@ -2111,6 +2171,10 @@ function renderHistory() {
     byDate[e.date].push(e);
   });
 
+  // Within a day: latest time first
+  const entryTime = e => e.time || e.startTime || '';
+  Object.values(byDate).forEach(arr => arr.sort((a, b) => entryTime(b).localeCompare(entryTime(a)) || b.id - a.id));
+
   list.innerHTML = Object.keys(byDate).sort().reverse().map(date => `
     <div style="margin-bottom:1rem;">
       <h3 style="margin-bottom:0.5rem">${formatDate(date)}</h3>
@@ -2138,7 +2202,7 @@ function renderHistoryEntry(e, exFilter) {
     const itemNames = (e.items || []).map(i => {
       if (!i.name) return null;
       const qty = i.quantity && i.quantity !== 1 ? ' ×' + i.quantity : '';
-      return i.name + qty;
+      return escapeHTML(i.name) + qty;
     }).filter(Boolean).join(', ');
     if (itemNames)  parts.push(itemNames);
     if (t.calories) parts.push(t.calories + ' kcal');
@@ -2147,14 +2211,14 @@ function renderHistoryEntry(e, exFilter) {
   } else if (e.type === 'weight') {
     detail = e.value + ' kg';
   } else if (e.type === 'gym') {
-    const exNames = (e.exercises || []).map(ex => ex.name).join(', ');
+    const exNames = escapeHTML((e.exercises || []).map(ex => ex.name).join(', '));
     const gymParts = [];
     if (e.startTime && e.endTime) gymParts.push(e.startTime + '–' + e.endTime);
     else if (e.startTime) gymParts.push(e.startTime);
     if (exNames)    gymParts.push(exNames);
     detail = gymParts.join(' · ');
   } else if (e.type === 'cardio') {
-    const parts = [e.activityType];
+    const parts = [escapeHTML(e.activityType || '')];
     if (e.distance) parts.push(e.distance + ' km');
     if (e.startTime && e.endTime) parts.push(e.startTime + '–' + e.endTime);
     else if (e.startTime) parts.push(e.startTime);
@@ -2167,12 +2231,12 @@ function renderHistoryEntry(e, exFilter) {
   }
 
   return `
-    <div class="card-row" onclick="openEntry(${e.id}, '${exFilter || ''}' )" style="cursor:pointer;">
+    <div class="card-row" onclick="openEntry(${e.id}, ${escapeHTML(JSON.stringify(exFilter || ''))})" style="cursor:pointer;">
       <div style="flex:1; min-width:0;">
         <div style="font-size:12px; color:var(--muted); margin-bottom:2px;">${dateTime}</div>
         <div style="font-size:15px;"><strong>${typeLabel}:</strong> ${detail}</div>
-        ${exFilter && e.type === 'gym' ? (() => { const ex = (e.exercises||[]).find(ex=>ex.name===exFilter); return ex ? '<div style="font-size:12px;color:var(--muted);margin-top:3px;">' + exFilter + ': ' + ex.sets.map(s=>Math.round(s.weight)+'kg×'+s.reps).join(', ') + '</div>' : ''; })() : ''}
-        ${e.note ? `<div style="font-size:13px; color:var(--muted); margin-top:2px">${e.note}</div>` : ''}
+        ${exFilter && e.type === 'gym' ? (() => { const ex = (e.exercises||[]).find(ex=>ex.name===exFilter); return ex ? '<div style="font-size:12px;color:var(--muted);margin-top:3px;">' + escapeHTML(exFilter) + ': ' + ex.sets.map(s=>Math.round(s.weight)+'kg×'+s.reps).join(', ') + '</div>' : ''; })() : ''}
+        ${e.note ? `<div style="font-size:13px; color:var(--muted); margin-top:2px">${escapeHTML(e.note)}</div>` : ''}
       </div>
       <span style="color:var(--muted); font-size:18px; padding-left:12px; flex-shrink:0;">›</span>
     </div>
@@ -2216,10 +2280,7 @@ function showScreen(name, btn) {
   if (name === 'history') renderHistory();
   if (name === 'charts') setTimeout(renderCharts, 0);
   if (name === 'settings') {
-      if (db.settings.calTarget)     document.getElementById('cal-target').value     = db.settings.calTarget;
-    if (db.settings.proteinTarget) document.getElementById('prot-target').value    = db.settings.proteinTarget;
-    if (db.settings.weightTarget)  document.getElementById('weight-target').value  = db.settings.weightTarget;
-    if (db.settings.riseTarget)    document.getElementById('rise-target').value     = db.settings.riseTarget;
+    fillTargetInputs();
     document.getElementById('day-start-time').value = db.settings.dayStartTime || '03:30';
     populateChartSettings();
     populateMuscleTargetsCard();
@@ -2227,6 +2288,7 @@ function showScreen(name, btn) {
   updateGithubConfigStatus();
   updateGithubExportStatus();
   updateGithubImportStatus();
+  updateBackupStatus();
 }
 
 
@@ -2275,7 +2337,7 @@ function formatDate(dateStr) {
 function saveDraft(type) {
   /* Serialise the current form state and write to db.drafts[type]. */
   if (!db.drafts) db.drafts = {};
-  const d = { savedAt: new Date().toISOString() };
+  const d = { savedAt: new Date().toISOString(), autoDT: isAutoDateTime(type) };
 
   if (type === 'weight') {
     d.value = getVal('w-value');
@@ -2385,7 +2447,12 @@ function restoreDraft(type) {
   /* Re-fill the form from db.drafts[type] if a draft exists. */
   const d = db.drafts && db.drafts[type];
   if (!d) return;
+  restoreDraftFields(type, d);
+  // Date/time the user never changed follow the clock, not the draft's old values
+  if (d.autoDT) refreshDateTime(type); else freezeDateTime(type);
+}
 
+function restoreDraftFields(type, d) {
   if (type === 'weight') {
     setVal('w-value', d.value);
     setVal('w-date',  d.date);
@@ -2490,8 +2557,8 @@ function wireFormDrafts() {
   Object.entries(formIds).forEach(([type, formId]) => {
     const form = document.getElementById(formId);
     if (!form) return;
-    form.addEventListener('input',  () => saveDraft(type));
-    form.addEventListener('change', () => saveDraft(type));
+    form.addEventListener('input',  () => { freezeDateTime(type); saveDraft(type); });
+    form.addEventListener('change', () => { freezeDateTime(type); saveDraft(type); });
     // Buttons that change the form structure (add/remove exercise, set, item)
     // fire no input event — save after their handler runs. Skip Save/Clear,
     // which clear the draft themselves.
@@ -2505,6 +2572,7 @@ function wireFormDrafts() {
   // Wake: only save a draft if the user actually changed the time from its default
   const riseForm = document.getElementById('form-rise');
   if (riseForm) {
+    ['input', 'change'].forEach(ev => riseForm.addEventListener(ev, () => freezeDateTime('rise')));
     riseForm.addEventListener('change', () => {
       const currentTime = getVal('wk-time');
       const defaultTime = nowTime();
@@ -2537,9 +2605,13 @@ function fmtWeight(w) {
   return parseFloat(w).toString();
 }
 
+let lastIssuedId = 0;
 function nextId() {
-  // Unique ID = current timestamp in milliseconds
-  return Date.now();
+  // Unique ID = current timestamp in milliseconds, never repeated
+  let id = Date.now();
+  if (id <= lastIssuedId) id = lastIssuedId + 1;
+  lastIssuedId = id;
+  return id;
 }
 
 
@@ -2553,10 +2625,7 @@ function renderAll() {
   renderHistory();
   populateCardioActivityDropdown();
   if (db.settings) {
-    if (db.settings.calTarget)     document.getElementById('cal-target').value     = db.settings.calTarget;
-    if (db.settings.proteinTarget) document.getElementById('prot-target').value    = db.settings.proteinTarget;
-    if (db.settings.weightTarget)  document.getElementById('weight-target').value  = db.settings.weightTarget;
-    if (db.settings.riseTarget)    document.getElementById('rise-target').value     = db.settings.riseTarget;
+    fillTargetInputs();
     populateChartSettings();
     populateMuscleTargetsCard();
   }
@@ -2577,14 +2646,20 @@ function renderAll() {
 
 /* ── Initialise ────────────────────────────────────────────────── */
 
-if (new URLSearchParams(window.location.search).get('test') === 'true') {
+var IS_TEST_MODE = new URLSearchParams(window.location.search).get('test') === 'true';
+if (IS_TEST_MODE) {
   loadDB();
   showTestScreen();
 } else {
   loadDB();
   rebuildCombinedLibraries(); // build combined arrays from whatever is in db
   renderAll();
+  lastSettingsSig = settingsSig(db.settings); // changes from here on are the user's
   loadDefaultLibraries(); // fetch fresh libraries from app repo on every load
+  requestPersistentStorage();
+  initAutoBackup();
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshAutoDateTimes(); });
+  window.addEventListener('pageshow', e => { if (e.persisted) refreshAutoDateTimes(); });
 }
 
 
@@ -2606,8 +2681,8 @@ function showLogForm(name, btn) {
 
   const hasDraft = db.drafts && db.drafts[name];
 
-  if (!hasDraft) {
-    // No draft in progress — refresh date/time to now
+  if (!hasDraft || isAutoDateTime(name)) {
+    // Nothing entered yet — refresh date/time to now
     refreshDateTime(name);
   }
   // If there is a draft, leave everything exactly as restored
@@ -2618,19 +2693,45 @@ function showLogForm(name, btn) {
   }
 }
 
-function refreshDateTime(formName) {
-  /* Update the date and time fields of one form to the current moment. */
-  const d = today();
-  const t = nowTime();
-  const map = {
-    weight:  [['w-date', d],  ['w-time', t]],
-    meal:    [['m-date', d],  ['m-time', t]],
-    gym: [['wo-date', d], ['wo-starttime', t]],
-    cardio:  [['c-date', d],  ['c-starttime', t]],
-    rise:   [['wk-date', d], ['wk-time', t]],
-    note:   [['n-date', d],  ['n-time', t]],
+/* A form's date/time fields follow the clock ("auto") until the user
+   enters anything in that form. Auto fields are set to now when the form
+   is shown, when the app comes back from the background, and when a draft
+   is restored — so a form left open overnight never saves yesterday's date. */
+// A function (not a variable) because init code above runs before this line
+function dateTimeFields() {
+  return {
+    weight: ['w-date',  'w-time'],
+    meal:   ['m-date',  'm-time'],
+    gym:    ['wo-date', 'wo-starttime'],
+    cardio: ['c-date',  'c-starttime'],
+    rise:   ['wk-date', 'wk-time'],
+    note:   ['n-date',  'n-time'],
   };
-  (map[formName] || []).forEach(([id, val]) => setVal(id, val));
+}
+
+function refreshDateTime(formName) {
+  /* Set one form's date and time fields to now; they follow the clock again. */
+  const ids = dateTimeFields()[formName];
+  if (!ids) return;
+  setVal(ids[0], today());
+  setVal(ids[1], nowTime());
+  ids.forEach(id => { const el = document.getElementById(id); if (el) el.dataset.auto = '1'; });
+}
+
+function isAutoDateTime(formName) {
+  const ids = dateTimeFields()[formName] || [];
+  return ids.length > 0 && ids.every(id => { const el = document.getElementById(id); return el && el.dataset.auto === '1'; });
+}
+
+function freezeDateTime(formName) {
+  (dateTimeFields()[formName] || []).forEach(id => { const el = document.getElementById(id); if (el) delete el.dataset.auto; });
+}
+
+function refreshAutoDateTimes() {
+  /* App resumed: bring the header and any untouched date/time fields up to date. */
+  const header = document.getElementById('log-date');
+  if (header) header.textContent = formatDate(today());
+  Object.keys(dateTimeFields()).forEach(f => { if (isAutoDateTime(f)) refreshDateTime(f); });
 }
 
 
@@ -2640,20 +2741,16 @@ function setFormDefaults() {
   /* Pre-fill date and time fields with current values.
      This means the user rarely needs to touch date/time — it's
      already correct for a log entry made right now. */
-  const d = today();
-  const t = nowTime();
+  Object.keys(dateTimeFields()).forEach(refreshDateTime);
+}
 
-  // Weight
-  setVal('w-date', d); setVal('w-time', t);
-  // Meal
-  setVal('m-date', d); setVal('m-time', t);
-  // Workout
-  setVal('wo-date', d); setVal('wo-starttime', t);
-  // Cardio
-  setVal('c-date', d); setVal('c-starttime', t);
-  // Rise
-  setVal('wk-date', d); setVal('wk-time', t);
-  // Deep work
+function fillTargetInputs() {
+  /* Show the stored targets; an empty field when there is none, so a
+     previous value can't be saved back by mistake. */
+  setVal('cal-target',    db.settings.calTarget     ?? '');
+  setVal('prot-target',   db.settings.proteinTarget ?? '');
+  setVal('weight-target', db.settings.weightTarget  ?? '');
+  setVal('rise-target',   db.settings.riseTarget    ?? '');
 }
 
 function setVal(id, val) {
@@ -2670,6 +2767,7 @@ function getVal(id) {
 /* ── SAVE: Weight ──────────────────────────────────────────────── */
 
 function saveWeight() {
+  if (savedJustNow('weight')) return;
   const value = parseFloat(getVal('w-value'));
   if (isNaN(value) || value <= 0) { showToast('Please enter a weight'); return; }
 
@@ -2682,11 +2780,13 @@ function saveWeight() {
     value: value
   });
 
+  markSaved('weight');
   saveDB();
   addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('weight');
   showToast('Weight saved ✓');
   setVal('w-value', '');
+  refreshDateTime('weight');
 }
 
 
@@ -2917,25 +3017,9 @@ function resetMealForm() {
 }
 
 function saveMeal() {
-  const items = [];
-  document.querySelectorAll('#meal-items-container .exercise-block').forEach(block => {
-    const num = cls => { const v = parseFloat(block.querySelector(cls)?.value); return isNaN(v) ? null : v; };
-    const toggle = block.querySelector('.mi-manual-toggle');
-    const isManual = toggle && toggle.dataset.manual === 'true';
-    const miSel = block.querySelector('.mi-select');
-    const name = isManual
-      ? (block.querySelector('.mi-name')?.value.trim() || '')
-      : (miSel ? miSel.value : '');
-    const qty  = parseFloat(block.querySelector('.mi-qty')?.value) || 1;
-    const cal  = num('.mi-cal'), pro = num('.mi-pro');
-    const note = block.querySelector('.mi-note')?.value.trim() || null;
-    const guess = isManual && block.querySelector('.mi-guess')?.checked ? true : null;
-    if (qty <= 0) { showToast('Quantity must be greater than 0'); return; }
-    if (name || cal || pro)
-      items.push({ name, quantity: qty, calories: cal, protein: pro, note, guess });
-  });
-
-  if (!items.length) { showToast('Please add at least one item'); return; }
+  if (savedJustNow('meal')) return;
+  const { items, error } = collectMealItems('#meal-items-container');
+  if (error) { showToast(error, 3000); return; }
 
   const sum = field => {
     const vals = items.map(i => i[field]).filter(v => v != null);
@@ -2952,11 +3036,12 @@ function saveMeal() {
     totals: { calories: sum('calories'), protein: sum('protein') }
   });
 
+  markSaved('meal');
   saveDB();
   addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('meal'); showToast('Meal saved ✓');
   resetMealForm();
-  setVal('m-date', today()); setVal('m-time', nowTime());
+  refreshDateTime('meal');
   // Re-render nutrition charts so today's bar updates immediately
   if (document.getElementById('screen-charts').classList.contains('active')) {
     renderCalChart(); renderProteinChart();
@@ -2967,11 +3052,14 @@ function saveMeal() {
 /* ── SAVE: Cardio ──────────────────────────────────────────────── */
 
 function saveCardio() {
+  if (savedJustNow('cardio')) return;
   const dist = parseFloat(getVal('c-dist'));
   const dur  = parseInt(getVal('c-dur'));
   const isManual = document.getElementById('c-type-manual-toggle')?.dataset.manual === 'true';
   const actType = getCardioActivityType();
   const needsDistDur = !isManual && CARDIO_DISTANCE_ACTIVITIES.includes(actType);
+
+  if (!actType) { showToast('Please enter an activity'); return; }
 
   if (needsDistDur && isNaN(dist) && isNaN(dur)) {
     showToast('Please enter distance or duration');
@@ -2997,6 +3085,7 @@ function saveCardio() {
     note: getVal('c-note') || null
   });
 
+  markSaved('cardio');
   saveDB();
   addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('cardio');
@@ -3004,13 +3093,14 @@ function saveCardio() {
 
   // Clear numeric fields; leave activity type and date
   ['c-dist','c-dur','c-hravg','c-hrmax','c-elev','c-note','c-endtime'].forEach(id => setVal(id, ''));
-  setVal('c-date', today()); setVal('c-starttime', nowTime());
+  refreshDateTime('cardio');
 }
 
 
 /* ── SAVE: Wake ────────────────────────────────────────────────── */
 
 function saveWake() {
+  if (savedJustNow('rise')) return;
   const time = getVal('wk-time');
   if (!time) { showToast('Please enter a rise time'); return; }
 
@@ -3022,16 +3112,19 @@ function saveWake() {
     time: time
   });
 
+  markSaved('rise');
   saveDB();
   addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('rise');
   showToast('Rise time saved ✓');
+  refreshDateTime('rise');
 }
 
 
 /* ── SAVE: Note ────────────────────────────────────────────────── */
 
 function saveNote() {
+  if (savedJustNow('note')) return;
   const text = getVal('n-text').trim();
   if (!text) { showToast('Please enter a note'); return; }
 
@@ -3044,6 +3137,7 @@ function saveNote() {
     text
   });
 
+  markSaved('note');
   saveDB();
   addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('note');
@@ -3288,11 +3382,13 @@ function addExerciseBlock(exerciseData, containerId) {
   const initialParams = (exerciseData && exerciseData.params) ? exerciseData.params : {};
   const initialGroup = exerciseData ? exerciseData.group : null;
 
-  if (initialGroup) {
-    // Manually-entered exercise (group is stored only for manual entries)
+  const inLibrary = (db.exercises || []).some(i => (typeof i === 'string' ? i : i.name) === initialName);
+  if (initialGroup || (initialName && !inLibrary)) {
+    // Manually-entered exercise (group is stored only for manual entries),
+    // or one no longer in the library: show it as typed so it isn't lost
     setExerciseMode(block, true);
     block.querySelector('.ex-name-manual').value = initialName;
-    block.querySelector('.ex-group').value = initialGroup;
+    block.querySelector('.ex-group').value = initialGroup || '';
   } else {
     setExerciseMode(block, false);
     if (initialName) renderExerciseParams(block, initialName, initialParams);
@@ -3394,8 +3490,7 @@ function addSetRow(blockId, setData) {
 
 function resetGymForm() {
   /* Clear the gym form for a fresh entry. */
-  setVal('wo-date', today());
-  setVal('wo-starttime', nowTime());
+  refreshDateTime('gym');
   setVal('wo-endtime', '');
   setVal('wo-note', ''); const woNote = document.getElementById('wo-note'); if (woNote) woNote.style.height = '';
   document.getElementById('exercises-container').innerHTML = '';
@@ -3404,55 +3499,89 @@ function resetGymForm() {
 }
 
 
+/* ── Shared readers (gym form and edit sheet use the same rules) ── */
+
+function collectExercises(containerSelector) {
+  /* Read exercise blocks → { exercises, error }. A block with sets but no
+     exercise chosen is an error, so its sets are never silently dropped. */
+  const exercises = [];
+  let error = null;
+  document.querySelectorAll(containerSelector + ' .exercise-block').forEach(block => {
+    if (error) return;
+    const { name, group } = getExerciseBlockInfo(block);
+    const rows = [...block.querySelectorAll('.set-row')]
+      .map(row => ({ row, w: row.querySelector('.s-weight').value.trim(), r: row.querySelector('.s-reps').value.trim() }))
+      .filter(x => x.w !== '' || x.r !== ''); // skip entirely empty rows
+    if (!name) {
+      if (rows.length) error = 'Choose an exercise for every block that has sets';
+      return;
+    }
+    const sets = [];
+    rows.forEach(({ row, w, r }) => {
+      const weight = Number(w), reps = Number(r);
+      if (w === '' || r === '' || isNaN(weight) || !Number.isInteger(reps) || reps < 1) {
+        error = error || 'Each set needs both weight and whole-number reps (≥1)';
+        return;
+      }
+      const snote = (row.querySelector('.s-note')?.value || '').trim() || null;
+      sets.push({ weight: parseFloat(weight.toFixed(2)), reps, ...(snote ? { note: snote } : {}) });
+    });
+    const params = {};
+    block.querySelectorAll('.ex-param, .ex-param-sub').forEach(el => {
+      const v = el.value.trim();
+      if (el.classList.contains('ex-param-sub')) {
+        // Store subOption nested in parent param
+        const parentKey = el.dataset.param.replace('_sub', '');
+        if (params[parentKey] != null) params[parentKey] = { value: params[parentKey], subOption: v };
+      } else {
+        params[el.dataset.param] = el.type === 'number' ? (v === '' ? null : parseFloat(v)) : v;
+      }
+    });
+    if (sets.length > 0) exercises.push({ name, ...(group ? { group } : {}), ...(Object.keys(params).length ? { params } : {}), sets });
+  });
+  if (!error && exercises.length === 0) error = 'Please add at least one exercise with sets';
+  return { exercises, error };
+}
+
+function collectMealItems(containerSelector) {
+  /* Read meal item blocks → { items, error }. */
+  const items = [];
+  let error = null;
+  document.querySelectorAll(containerSelector + ' .exercise-block').forEach(block => {
+    const num = cls => { const v = parseFloat(block.querySelector(cls)?.value); return isNaN(v) ? null : v; };
+    const toggle = block.querySelector('.mi-manual-toggle');
+    const isManual = toggle && toggle.dataset.manual === 'true';
+    const miSel = block.querySelector('.mi-select');
+    const name = isManual
+      ? (block.querySelector('.mi-name')?.value.trim() || '')
+      : (miSel ? miSel.value : '');
+    const qtyRaw = (block.querySelector('.mi-qty')?.value || '').trim();
+    const qty = qtyRaw === '' ? 1 : Number(qtyRaw);
+    const cal = num('.mi-cal'), pro = num('.mi-pro');
+    const note = block.querySelector('.mi-note')?.value.trim() || null;
+    const guess = isManual && block.querySelector('.mi-guess')?.checked ? true : null;
+    if (!(name || cal || pro)) return; // empty block
+    if (isNaN(qty) || qty <= 0) { error = error || 'Quantity must be greater than 0'; return; }
+    items.push({ name, quantity: qty, calories: cal, protein: pro, note, guess });
+  });
+  if (!error && !items.length) error = 'Please add at least one item';
+  return { items, error };
+}
+
+/* Stop a double tap on Save from creating the same entry twice */
+const lastSaveAt = {};
+function savedJustNow(type) { return Date.now() - (lastSaveAt[type] || 0) < 1500; }
+function markSaved(type) { lastSaveAt[type] = Date.now(); }
+
+
 /* ── SAVE: Workout ─────────────────────────────────────────────── */
 
 function saveWorkout() {
   /* Collect gym form data and save as a log entry.
      Requires at least one exercise with at least one set. */
-
-  // Collect and validate exercises in a single pass
-  const exercises = [];
-  let hasIncomplete = false;
-
-  document.querySelectorAll('#exercises-container .exercise-block').forEach(block => {
-    const { name, group } = getExerciseBlockInfo(block);
-    if (!name) return; // skip blocks with no exercise selected/entered
-
-    const sets = [];
-    block.querySelectorAll('.set-row').forEach(row => {
-      const weight = parseFloat(row.querySelector('.s-weight').value);
-      const reps   = parseInt(row.querySelector('.s-reps').value);
-      if (isNaN(weight) && isNaN(reps)) return; // skip entirely empty rows
-      if (isNaN(weight) || isNaN(reps) || reps < 1 || !Number.isInteger(reps)) { hasIncomplete = true; return; }
-      const snote = (row.querySelector('.s-note')?.value || '').trim() || null;
-      sets.push({ weight: parseFloat(weight.toFixed(2)), reps: Math.round(reps), ...(snote ? { note: snote } : {}) });
-    });
-
-    const pEls1 = block.querySelectorAll('.ex-param, .ex-param-sub');
-    const params1 = {};
-    pEls1.forEach(el => {
-      const v = el.value.trim();
-      if (el.classList.contains('ex-param-sub')) {
-        // Store subOption nested in parent param
-        const parentKey = el.dataset.param.replace('_sub', '');
-        if (params1[parentKey] != null) {
-          params1[parentKey] = { value: params1[parentKey], subOption: v };
-        }
-      } else {
-        params1[el.dataset.param] = el.type === 'number' ? (v === '' ? null : parseFloat(v)) : v;
-      }
-    });
-    if (sets.length > 0) exercises.push({ name, ...(group ? { group } : {}), ...(Object.keys(params1).length ? { params: params1 } : {}), sets });
-  });
-
-  if (hasIncomplete) {
-    showToast('Each set needs both weight and whole-number reps (≥1)');
-    return;
-  }
-  if (exercises.length === 0) {
-    showToast('Please add at least one exercise with sets');
-    return;
-  }
+  if (savedJustNow('gym')) return;
+  const { exercises, error } = collectExercises('#exercises-container');
+  if (error) { showToast(error, 3000); return; }
 
   const endTime = getVal('wo-endtime') || null;
 
@@ -3469,6 +3598,7 @@ function saveWorkout() {
 
   // Clear the draft
 
+  markSaved('gym');
   saveDB();
   addUnsyncedId(id); // mark as unsynced until next GitHub export
 
@@ -3592,7 +3722,7 @@ function buildWorkoutShareText(entry) {
 function buildViewBody(e) {
   /* Renders a clean read-only summary of any log entry. */
   const row = (label, value) => value != null && value !== ''
-    ? `<div class="card-row"><span style="color:var(--muted);font-size:14px">${label}</span><span style="font-size:15px;text-align:right">${value}</span></div>`
+    ? `<div class="card-row"><span style="color:var(--muted);font-size:14px">${label}</span><span style="font-size:15px;text-align:right;white-space:pre-wrap;overflow-wrap:anywhere;">${escapeHTML(String(value))}</span></div>`
     : '';
 
   if (e.type === 'weight') {
@@ -3619,8 +3749,8 @@ function buildViewBody(e) {
       const qtyStr = (item.quantity && item.quantity !== 1) ? ' ×' + item.quantity : '';
       return `<div class="card-row">
         <div>
-          <div style="font-size:15px;font-weight:500">${item.name || 'Item ' + (i+1)}${qtyStr}</div>
-          <div style="font-size:13px;color:var(--muted)">${[...parts, ...(item.note ? [item.note] : [])].join(' · ')}</div>
+          <div style="font-size:15px;font-weight:500">${escapeHTML(item.name || 'Item ' + (i+1))}${qtyStr}</div>
+          <div style="font-size:13px;color:var(--muted)">${escapeHTML([...parts, ...(item.note ? [item.note] : [])].join(' · '))}</div>
         </div>
       </div>`;
     }).join('');
@@ -3641,6 +3771,7 @@ function buildViewBody(e) {
       ${row('Start', e.startTime)}
       ${row('Activity', e.activityType)}
       ${row('Distance', e.distance  != null ? e.distance  + ' km'  : null)}
+      ${row('Duration', e.duration  != null ? e.duration  + ' min' : null)}
       ${row('End', e.endTime || null)}
       ${row('Avg HR',   e.hrAvg     != null ? e.hrAvg     + ' bpm' : null)}
       ${row('Max HR',   e.hrMax     != null ? e.hrMax     + ' bpm' : null)}
@@ -3656,7 +3787,7 @@ function buildViewBody(e) {
           <span style="color:var(--muted)">${i + 1}</span>
           <span>${s.weight != null ? fmtWeight(s.weight) + ' kg' : '—'}</span>
           <span>${s.reps != null ? s.reps + ' reps' : '—'}</span>
-          <span style="color:var(--muted);font-style:italic;word-break:break-word;">${s.note || ''}</span>
+          <span style="color:var(--muted);font-style:italic;word-break:break-word;">${escapeHTML(s.note || '')}</span>
         </div>`
       ).join('');
       const paramsHTML = ex.params && Object.keys(ex.params).length
@@ -3671,7 +3802,7 @@ function buildViewBody(e) {
             .join(', ') + '</div>'
         : '';
       return `<div class="gym-exercise-view" style="margin-bottom:0.75rem;">
-        <div class="gym-ex-name" style="font-weight:500;margin-bottom:4px;">${ex.name}</div>
+        <div class="gym-ex-name" style="font-weight:500;margin-bottom:4px;">${escapeHTML(ex.name)}</div>
         ${paramsHTML}
         ${setsHTML}
       </div>`;
@@ -3704,7 +3835,7 @@ function buildEditForm(e) {
   const numField = (id, label, val, step) =>
     `<div class="field"><label>${label}</label><input type="number" class="field-number" id="${id}" value="${val ?? ''}" step="${step||1}" min="0" inputmode="decimal"></div>`;
   const textField = (id, label, val) =>
-    `<div class="field"><label>${label}</label><textarea class="field-textarea" id="${id}">${val || ''}</textarea></div>`;
+    `<div class="field"><label>${label}</label><textarea class="field-textarea" id="${id}">${escapeHTML(val || '')}</textarea></div>`;
   const row2 = (...fields) => `<div class="field-row">${fields.join('')}</div>`;
 
   if (e.type === 'weight') {
@@ -3748,7 +3879,7 @@ function buildEditForm(e) {
   if (e.type === 'cardio') {
     const isLibraryActivity = (db.cardioActivities || []).some(a => (typeof a === 'string' ? a : a.name) === e.activityType);
     const eManual = !!e.activityType && !isLibraryActivity;
-    const actOpts = (db.cardioActivities || ['Cycle','Run']).map(a => { const n = typeof a === 'string' ? a : a.name; return `<option ${n === e.activityType ? 'selected' : ''}>${n}</option>`; }).join('');
+    const actOpts = (db.cardioActivities || ['Cycle','Run']).map(a => { const n = typeof a === 'string' ? a : a.name; return `<option ${n === e.activityType ? 'selected' : ''}>${escapeHTML(n)}</option>`; }).join('');
     const showDist = !eManual && CARDIO_DISTANCE_ACTIVITIES.includes(e.activityType);
     return `<div class="card" style="margin-bottom:0.75rem;">` +
       `<div style="display:grid;grid-template-columns:1fr auto 1fr;align-items:center;margin-bottom:4px;">` +
@@ -3757,18 +3888,19 @@ function buildEditForm(e) {
       `<span style="font-size:12px;color:var(--muted);">Enter manually</span>` +
       `<div id="e-acttype-manual-toggle" class="cardio-manual-toggle" data-manual="${eManual ? 'true' : 'false'}" ` +
       `style="width:36px;height:20px;border-radius:10px;background:${eManual ? 'var(--accent)' : 'var(--border)'};position:relative;cursor:pointer;transition:background 0.2s;flex-shrink:0;" ` +
-      `onclick="toggleCardioManual(this,'e-acttype','e-acttype-manual','e-distfields-wrapper',['e-dist','e-hravg','e-hrmax','e-elev'],false)">` +
+      `onclick="toggleCardioManual(this,'e-acttype','e-acttype-manual','e-distfields-wrapper',['e-dist','e-dur','e-hravg','e-hrmax','e-elev'],false)">` +
       `<div style="position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:white;transition:transform 0.2s;box-shadow:0 1px 3px rgba(0,0,0,0.3);${eManual ? 'transform:translateX(16px);' : ''}"></div>` +
       `</div></label><div></div></div>` +
       `<div class="field">` +
       `<select class="field-select" id="e-acttype" style="${eManual ? 'display:none;' : ''}" onchange="updateCardioDistFieldsVisibility('e-acttype','e-acttype-manual','e-distfields-wrapper')">${actOpts}</select>` +
-      `<input type="text" class="field-text" id="e-acttype-manual" placeholder="Activity name" value="${eManual ? e.activityType : ''}" style="${eManual ? '' : 'display:none;'}">` +
+      `<input type="text" class="field-text" id="e-acttype-manual" placeholder="Activity name" value="${eManual ? escapeHTML(e.activityType) : ''}" style="${eManual ? '' : 'display:none;'}">` +
       `</div>` +
-      `<div class="field-row" style="grid-template-columns:1fr 1fr 1fr;">` +
+      `<div class="field-row" style="grid-template-columns:1.5fr 1fr 1fr;">` +
       dateField('e-date', e.date) + timeField('e-time', 'Start', e.startTime) + timeField('e-endtime', 'End', e.endTime) +
       `</div>` +
       `<div id="e-distfields-wrapper" style="${showDist ? '' : 'display:none;'}">` +
-      numField('e-dist', 'Distance (km)', e.distance, '0.1') +
+      row2(numField('e-dist', 'Distance (km)', e.distance, '0.1'),
+           numField('e-dur', 'Duration (min)', e.duration, '1')) +
       row2(numField('e-hravg', 'Avg HR (bpm)', e.hrAvg, '1'),
            numField('e-hrmax', 'Max HR (bpm)', e.hrMax, '1')) +
       numField('e-elev', 'Elevation (m)', e.elevationGain, '1') +
@@ -3778,7 +3910,7 @@ function buildEditForm(e) {
 
   if (e.type === 'gym') {
     return `<div class="card" style="margin-bottom:0.75rem;">` +
-      `<div class="field-row" style="grid-template-columns:1fr 1fr 1fr;">` +
+      `<div class="field-row" style="grid-template-columns:1.5fr 1fr 1fr;">` +
       dateField('e-date', e.date) + timeField('e-time', 'Start', e.startTime) + timeField('e-endtime', 'End', e.endTime) +
       `</div>` + textField('e-note', 'Note', e.note) + `</div>` +
       `<div id="sheet-exercises-container" style="margin-top:0.5rem;"></div>
@@ -3963,8 +4095,10 @@ function buildSheetExercises(exercises) {
 /* ── Save edits back to db ─────────────────────────────────────── */
 
 function saveEdit() {
-  const entry = db.logs.find(e => e.id === currentEditId);
-  if (!entry) return;
+  const original = db.logs.find(e => e.id === currentEditId);
+  if (!original) return;
+  // Edit a copy: if validation fails, the saved entry is untouched
+  const entry = JSON.parse(JSON.stringify(original));
 
   const num = id => { const v = parseFloat(document.getElementById(id)?.value); return isNaN(v) ? null : v; };
   const str = id => document.getElementById(id)?.value?.trim() || null;
@@ -3996,24 +4130,8 @@ function saveEdit() {
     entry.time = str('e-time') || entry.time;
     entry.note = str('e-note') || null;
 
-    const items = [];
-    document.querySelectorAll('#sheet-meal-items-container .exercise-block').forEach(block => {
-      const numB = cls => { const v = parseFloat(block.querySelector(cls)?.value); return isNaN(v) ? null : v; };
-      const toggle = block.querySelector('.mi-manual-toggle');
-      const isManual = toggle && toggle.dataset.manual === 'true';
-      const miSel = block.querySelector('.mi-select');
-      const name = isManual
-        ? (block.querySelector('.mi-name')?.value.trim() || '')
-        : (miSel ? miSel.value : '');
-      const qty  = parseFloat(block.querySelector('.mi-qty')?.value) || 1;
-      const cal  = numB('.mi-cal'), pro = numB('.mi-pro');
-      const note = block.querySelector('.mi-note')?.value.trim() || null;
-      const guess = isManual && block.querySelector('.mi-guess')?.checked ? true : null;
-      if (name || cal || pro)
-        items.push({ name, quantity: qty, calories: cal, protein: pro, note, guess });
-    });
-
-    if (!items.length) { showToast('Please add at least one item'); return; }
+    const { items, error } = collectMealItems('#sheet-meal-items-container');
+    if (error) { showToast(error, 3000); return; }
 
     const sumF = field => {
       const vals = items.map(i => i[field]).filter(v => v != null);
@@ -4033,7 +4151,7 @@ function saveEdit() {
       ? (document.getElementById('e-acttype-manual')?.value.trim() || entry.activityType)
       : (document.getElementById('e-acttype')?.value || entry.activityType);
     entry.distance       = num('e-dist');
-    entry.duration       = num('e-dur');
+    if (document.getElementById('e-dur')) entry.duration = num('e-dur');
     entry.hrAvg          = num('e-hravg');
     entry.hrMax          = num('e-hrmax');
     entry.elevationGain  = num('e-elev');
@@ -4045,49 +4163,14 @@ function saveEdit() {
     entry.date      = str('e-date') || entry.date;
     entry.startTime = str('e-time') || entry.startTime;
     entry.endTime   = str('e-endtime') || null;
-    entry.duration  = num('e-dur');
     entry.note      = str('e-note');
 
-    // Collect exercises from sheet blocks
-    const exercises = [];
-    let hasIncomplete = false;
-    document.querySelectorAll('#sheet-exercises-container .exercise-block').forEach(block => {
-      const { name, group } = getExerciseBlockInfo(block);
-      if (!name) return;
-      const sets = [];
-      block.querySelectorAll('.set-row').forEach(row => {
-        const weight = parseFloat(row.querySelector('.s-weight').value);
-        const reps   = parseInt(row.querySelector('.s-reps').value);
-        if (isNaN(weight) && isNaN(reps)) return; // skip empty rows
-        if (isNaN(weight) || isNaN(reps) || reps < 1 || !Number.isInteger(reps)) { hasIncomplete = true; return; }
-        const snote2 = (row.querySelector('.s-note')?.value || '').trim() || null;
-        sets.push({ weight: parseFloat(weight.toFixed(2)), reps: Math.round(reps), ...(snote2 ? { note: snote2 } : {}) });
-      });
-      const pEls3 = block.querySelectorAll('.ex-param, .ex-param-sub');
-      const params3 = {};
-      pEls3.forEach(el => {
-        const v = el.value.trim();
-        if (el.classList.contains('ex-param-sub')) {
-          const parentKey = el.dataset.param.replace('_sub', '');
-          if (params3[parentKey] != null) params3[parentKey] = { value: params3[parentKey], subOption: v };
-        } else {
-          params3[el.dataset.param] = el.type === 'number' ? (v === '' ? null : parseFloat(v)) : v;
-        }
-      });
-      if (sets.length > 0) exercises.push({ name, ...(group ? { group } : {}), ...(Object.keys(params3).length ? { params: params3 } : {}), sets });
-    });
-
-    if (hasIncomplete) {
-      showToast('Each set needs both weight and whole-number reps (≥1)');
-      return;
-    }
-    if (exercises.length === 0) {
-      showToast('Please add at least one exercise with sets');
-      return;
-    }
+    const { exercises, error } = collectExercises('#sheet-exercises-container');
+    if (error) { showToast(error, 3000); return; }
     entry.exercises = exercises;
   }
 
+  db.logs[db.logs.indexOf(original)] = entry;
   saveDB();
   renderHistory();
   switchToViewMode();
@@ -4152,6 +4235,10 @@ function getWeightByDay() {
     .map(e => ({ date: e.date, value: e.value }));
 }
 
+function chartLocalDateStr(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
 function forwardFill(sparse) {
   /* Given a sparse array of { date, value } points, return a dense
      array covering every calendar day from first to last date,
@@ -4165,7 +4252,7 @@ function forwardFill(sparse) {
   let lastVal = sparse[0].value;
 
   while (cursor <= end) {
-    const dateStr = cursor.toISOString().slice(0, 10);
+    const dateStr = chartLocalDateStr(cursor);
     // Advance sparse pointer to this date if available
     if (si < sparse.length && sparse[si].date === dateStr) {
       lastVal = sparse[si].value;
@@ -4261,6 +4348,7 @@ function renderWeightChart() {
       '<button class="chart-toggle"        id="weight-range-all" onclick="setWeightRange(0)">All</button>' +
     '</div>';
   createChartCard('weight', headerHTML, 'chart-weight', 'chart-weight-empty', 'No weight entries yet');
+  if (weightChartInstance) { weightChartInstance.destroy(); weightChartInstance = null; }
 
   const allRaw = getWeightByDay();
   const canvas = document.getElementById('chart-weight');
@@ -4277,17 +4365,17 @@ function renderWeightChart() {
 
   let rangeStart = null;
   if (weightRangeMonths > 0) {
-    const d = new Date();
+    const tpR = logicalToday().split('-').map(Number); const d = new Date(tpR[0], tpR[1]-1, tpR[2], 12);
     if (weightRangeMonths < 1) {
       const tp = logicalToday().split('-').map(Number);
       const td = new Date(tp[0],tp[1]-1,tp[2]);
       const dow = td.getDay();
       td.setDate(td.getDate() - (dow === 0 ? 6 : dow - 1));
-      d.setFullYear(td.getFullYear()); d.setMonth(td.getMonth()); d.setDate(td.getDate()); d.setHours(12,0,0,0);
+      d.setFullYear(td.getFullYear(), td.getMonth(), td.getDate()); d.setHours(12,0,0,0);
     } else {
       d.setDate(d.getDate() - Math.round(weightRangeMonths * 30));
     }
-    rangeStart = d.toISOString().slice(0, 10);
+    rangeStart = chartLocalDateStr(d);
   }
 
   const raw = rangeStart ? allRaw.filter(p => p.date >= rangeStart) : allRaw;
@@ -4298,6 +4386,7 @@ function renderWeightChart() {
 
   // Scatter data: individual raw points
   const scatterData = raw.map(p => ({ x: p.date, y: p.value }));
+  const weightXMax = allRaw[allRaw.length - 1].date > logicalToday() ? allRaw[allRaw.length - 1].date : logicalToday();
 
   // 7-day rolling average line
   const allFilled = forwardFill(allRaw);
@@ -4380,7 +4469,7 @@ function renderWeightChart() {
         }
       },
       scales: {
-        x: makeXScale(rangeStart || allRaw[0].date, allRaw, weightRangeMonths, mutedColor, borderColor),
+        x: makeXScale(rangeStart || allRaw[0].date, allRaw, weightRangeMonths, mutedColor, borderColor, weightXMax),
         y: {
           min: yMin, max: yMax,
           title: { display: true, text: 'kg', color: mutedColor, font: { size: 11 } },
@@ -4462,6 +4551,7 @@ function renderRiseChart() {
       '<button class="chart-toggle"        id="rise-range-all" onclick="setRiseRange(0)">All</button>' +
     '</div>';
   createChartCard('rise', headerHTML, 'chart-rise', 'chart-rise-empty', 'No rise time entries yet');
+  if (riseChartInstance) { riseChartInstance.destroy(); riseChartInstance = null; }
 
   const allRaw = getRiseByDay();
   const canvas = document.getElementById('chart-rise');
@@ -4478,22 +4568,24 @@ function renderRiseChart() {
 
   let rangeStart = null;
   if (riseRangeMonths > 0) {
-    const d = new Date();
+    const tpR = logicalToday().split('-').map(Number); const d = new Date(tpR[0], tpR[1]-1, tpR[2], 12);
     if (riseRangeMonths < 1) {
       const tp = logicalToday().split('-').map(Number);
       const td = new Date(tp[0],tp[1]-1,tp[2]);
       const dow = td.getDay();
       td.setDate(td.getDate() - (dow === 0 ? 6 : dow - 1));
-      d.setFullYear(td.getFullYear()); d.setMonth(td.getMonth()); d.setDate(td.getDate()); d.setHours(12,0,0,0);
+      d.setFullYear(td.getFullYear(), td.getMonth(), td.getDate()); d.setHours(12,0,0,0);
     } else {
       d.setDate(d.getDate() - Math.round(riseRangeMonths * 30));
     }
-    rangeStart = d.toISOString().slice(0,10);
+    rangeStart = chartLocalDateStr(d);
   }
 
   const raw = rangeStart ? allRaw.filter(p => p.date >= rangeStart) : allRaw;
   if (raw.length === 0) { canvas.style.display='none'; empty.style.display='block'; empty.textContent='No data in this range'; return; }
 
+  const riseLatest = allRaw[allRaw.length - 1].date;
+  const riseXMax = riseLatest > logicalToday() ? riseLatest : logicalToday();
   // Scatter data: individual raw points only
   let scatterData;
   if (riseRangeMonths === 0.25 && rangeStart) {
@@ -4503,7 +4595,7 @@ function renderRiseChart() {
     for (let i = 0; i < 7; i++) {
       const d = new Date(rangeStart + 'T12:00:00'); d.setDate(d.getDate() + i);
       const dateStr = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
-      if (dateStr <= logicalToday() && rawSet[dateStr] != null)
+      if (dateStr <= riseXMax && rawSet[dateStr] != null)
         scatterData.push({ x: dateStr, y: rawSet[dateStr] });
     }
   } else {
@@ -4573,7 +4665,7 @@ function renderRiseChart() {
           riseRangeMonths === 0.25 && rangeStart ? (() => {
             const d = new Date(rangeStart + 'T12:00:00'); d.setDate(d.getDate() + 6);
             return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
-          })() : null),
+          })() : riseXMax),
         y: {
           min: yMin, max: yMax,
           title: { display: false },
@@ -4641,8 +4733,8 @@ function makeXScale(rangeStart, allRaw, rangeMonths, mutedColor, borderColor, xM
     ticks: {
       font: { size: 11 }, color: mutedColor, maxRotation: 0, autoSkip: false, maxTicksLimit: 10000,
       callback: function(value) {
-        const d = new Date(value + 12*3600*1000);
-        const day = d.getUTCDate(), dow = d.getUTCDay();
+        const d = new Date(value);
+        const day = d.getDate(), dow = d.getDay();
         if (day === 1) return '1 ' + new Date(value).toLocaleDateString('en-GB',{month:'short'});
         if ((rangeMonths === 1 || rangeMonths === 0.25) && dow === 1) return String(day);
         return null;
@@ -4672,7 +4764,7 @@ function getCalByDay() {
     let calDay = e.date;
     if (h * 60 + m < getDayStartHour() * 60) {
       const d = new Date(e.date + 'T12:00:00'); d.setDate(d.getDate() - 1);
-      calDay = d.toISOString().slice(0,10);
+      calDay = chartLocalDateStr(d);
     }
     totals[calDay] = (totals[calDay] || 0) + e.totals.calories;
   });
@@ -4716,7 +4808,7 @@ function getProteinByDay() {
     let calDay = e.date;
     if (h * 60 + m < getDayStartHour() * 60) {
       const d = new Date(e.date + 'T12:00:00'); d.setDate(d.getDate() - 1);
-      calDay = d.toISOString().slice(0,10);
+      calDay = chartLocalDateStr(d);
     }
     totals[calDay] = (totals[calDay] || 0) + e.totals.protein;
   });
@@ -4747,6 +4839,7 @@ function setProteinRange(months) {
 
 function renderCalChart() {
   createChartCard('cal', '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem;"><div style="font-size:15px;font-weight:500">Calories</div></div><div style="display:flex;gap:4px;margin-bottom:0.75rem;"><button class="chart-toggle active" id="cal-range-1w" onclick="setCalRange(0.25)">This week</button><button class="chart-toggle" id="cal-range-1m" onclick="setCalRange(1)">30 days</button><button class="chart-toggle" id="cal-range-3m" onclick="setCalRange(3)">90 days</button><button class="chart-toggle" id="cal-range-all" onclick="setCalRange(0)">All</button></div>', 'chart-cal', 'chart-cal-empty', 'No calorie entries yet');
+  if (window['_calChartInst']) { window['_calChartInst'].destroy(); window['_calChartInst'] = null; }
   const allRaw = getCalByDay();
   const canvas = document.getElementById('chart-cal');
   const empty  = document.getElementById('chart-cal-empty');
@@ -4756,13 +4849,13 @@ function renderCalChart() {
 
   let rangeStart = null;
   if (calRangeMonths > 0) {
-    const d = new Date();
+    const tpR = logicalToday().split('-').map(Number); const d = new Date(tpR[0], tpR[1]-1, tpR[2], 12);
     if (calRangeMonths < 1) {
       const tp = logicalToday().split('-').map(Number); const td = new Date(tp[0],tp[1]-1,tp[2]);
       const dow = td.getDay(); td.setDate(td.getDate() - (dow === 0 ? 6 : dow - 1));
-      d.setFullYear(td.getFullYear()); d.setMonth(td.getMonth()); d.setDate(td.getDate()); d.setHours(12,0,0,0);
+      d.setFullYear(td.getFullYear(), td.getMonth(), td.getDate()); d.setHours(12,0,0,0);
     } else { d.setDate(d.getDate() - Math.round(calRangeMonths * 30)); }
-    rangeStart = d.toISOString().slice(0, 10);
+    rangeStart = chartLocalDateStr(d);
   }
 
   const targetVal = db.settings && db.settings.calTarget ? db.settings.calTarget : null;
@@ -4963,6 +5056,7 @@ function renderCalChart() {
 
 function renderProteinChart() {
   createChartCard('protein', '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem;"><div style="font-size:15px;font-weight:500">Protein</div></div><div style="display:flex;gap:4px;margin-bottom:0.75rem;"><button class="chart-toggle active" id="protein-range-1w" onclick="setProteinRange(0.25)">This week</button><button class="chart-toggle" id="protein-range-1m" onclick="setProteinRange(1)">30 days</button><button class="chart-toggle" id="protein-range-3m" onclick="setProteinRange(3)">90 days</button><button class="chart-toggle" id="protein-range-all" onclick="setProteinRange(0)">All</button></div>', 'chart-protein', 'chart-protein-empty', 'No protein entries yet');
+  if (window['_protChartInst']) { window['_protChartInst'].destroy(); window['_protChartInst'] = null; }
   const allRaw = getProteinByDay();
   const canvas = document.getElementById('chart-protein');
   const empty  = document.getElementById('chart-protein-empty');
@@ -4972,13 +5066,13 @@ function renderProteinChart() {
 
   let rangeStart = null;
   if (proteinRangeMonths > 0) {
-    const d = new Date();
+    const tpR = logicalToday().split('-').map(Number); const d = new Date(tpR[0], tpR[1]-1, tpR[2], 12);
     if (proteinRangeMonths < 1) {
       const tp = logicalToday().split('-').map(Number); const td = new Date(tp[0],tp[1]-1,tp[2]);
       const dow = td.getDay(); td.setDate(td.getDate() - (dow === 0 ? 6 : dow - 1));
-      d.setFullYear(td.getFullYear()); d.setMonth(td.getMonth()); d.setDate(td.getDate()); d.setHours(12,0,0,0);
+      d.setFullYear(td.getFullYear(), td.getMonth(), td.getDate()); d.setHours(12,0,0,0);
     } else { d.setDate(d.getDate() - Math.round(proteinRangeMonths * 30)); }
-    rangeStart = d.toISOString().slice(0, 10);
+    rangeStart = chartLocalDateStr(d);
   }
 
   const targetVal = db.settings && db.settings.proteinTarget ? db.settings.proteinTarget : null;
@@ -5228,8 +5322,8 @@ function makeXScale(rangeStart, allRaw, rangeMonths, mutedColor, borderColor, xM
     ticks: {
       font: { size: 11 }, color: mutedColor, maxRotation: 0, autoSkip: false, maxTicksLimit: 10000,
       callback: function(value) {
-        const d = new Date(value + 12*3600*1000);
-        const day = d.getUTCDate(), dow = d.getUTCDay();
+        const d = new Date(value);
+        const day = d.getDate(), dow = d.getDay();
         if (day === 1) return '1 ' + new Date(value).toLocaleDateString('en-GB',{month:'short'});
         if ((rangeMonths === 1 || rangeMonths === 0.25) && dow === 1) return String(day);
         return null;
@@ -5249,7 +5343,7 @@ function forwardFill(sparse) {
   const end   = new Date(sparse[sparse.length-1].date + 'T12:00:00');
   let si = 0;
   for (let d = new Date(start); d <= end; d.setDate(d.getDate()+1)) {
-    const dateStr = d.toISOString().slice(0,10);
+    const dateStr = chartLocalDateStr(d);
     if (si < sparse.length && sparse[si].date === dateStr) {
       result.push({date: dateStr, value: sparse[si].value});
       si++;
@@ -5326,13 +5420,22 @@ function getActivityDays() {
   days.forEach(d => { dayMap[d.date] = d; });
 
   db.logs.forEach(e => {
-    if (!dayMap[e.date]) return;
+    if (e.type !== 'gym' && e.type !== 'cardio') return;
+    let sessDay = e.date;
+    if (e.startTime) {
+      const [h, m] = e.startTime.split(':').map(Number);
+      if (h * 60 + m < getDayStartHour() * 60) {
+        const sd = new Date(e.date + 'T12:00:00'); sd.setDate(sd.getDate() - 1);
+        sessDay = chartLocalDateStr(sd);
+      }
+    }
+    if (!dayMap[sessDay]) return;
     if (e.type === 'gym') {
-      dayMap[e.date].sessions.push({ type: 'gym', startTime: e.startTime || '00:00' });
+      dayMap[sessDay].sessions.push({ type: 'gym', startTime: e.startTime || '00:00' });
     } else if (e.type === 'cardio') {
       const act = (e.activityType || '').toLowerCase();
       const type = act === 'cycle' ? 'cycle' : act === 'run' ? 'run' : 'other';
-      dayMap[e.date].sessions.push({ type, label: e.activityType || 'Cardio', startTime: e.startTime || '00:00' });
+      dayMap[sessDay].sessions.push({ type, label: e.activityType || 'Cardio', startTime: e.startTime || '00:00' });
     }
   });
 
@@ -5376,6 +5479,7 @@ function renderActivityChart() {
     '</div>';
 
   createChartCard('activity', headerHTML, 'chart-activity', 'chart-activity-empty', 'No activity this week');
+  if (activityChartInstance) { activityChartInstance.destroy(); activityChartInstance = null; }
   const canvas = document.getElementById('chart-activity');
   const empty  = document.getElementById('chart-activity-empty');
   if (!canvas) return;
@@ -5546,7 +5650,7 @@ function updateGithubExportStatus() {
     el.textContent = 'Last: ' + d.toLocaleDateString('en-GB', {day:'numeric',month:'short',year:'numeric'}) +
       ' · ' + count + ' unsynced';
   } else {
-    el.textContent = count + ' unsynced entries';
+    el.textContent = count + ' unsynced entr' + (count === 1 ? 'y' : 'ies');
   }
 }
 
@@ -5563,10 +5667,9 @@ function updateGithubImportStatus() {
 }
 
 function getUnsyncedCount() {
-  const lastExport = localStorage.getItem('gh_last_export');
-  if (!lastExport) return db.logs.length;
-  const lastExportTime = new Date(lastExport).getTime();
-  return db.logs.filter(e => e.id > lastExportTime).length;
+  /* Entries saved on this device that are not yet exported to GitHub. */
+  const ids = getUnsyncedIds();
+  return db.logs.filter(e => ids.has(e.id)).length;
 }
 
 function loadGithubConfig(event) {
@@ -5584,10 +5687,16 @@ function loadGithubConfig(event) {
         if (key.trim() === 'token') token = val;
       });
       if (!repo || !token) { showToast('Invalid config file'); return; }
+      if (localStorage.getItem('gh_repo') !== repo) {
+        // Different data repo: forget what was backed up to the old one
+        ['gh_pending_sha', 'gh_pending_sig', 'gh_settings_uploaded', 'gh_last_backup',
+         'gh_last_export', 'gh_last_import'].forEach(k => localStorage.removeItem(k));
+      }
       localStorage.setItem('gh_repo',  repo);
       localStorage.setItem('gh_token', token);
       updateGithubConfigStatus();
       updateGithubExportStatus();
+      scheduleAutoBackup(500);
       showToast('Config loaded \u2713');
     } catch(err) {
       showToast('Error reading config: ' + err.message);
@@ -5602,142 +5711,448 @@ function loadGithubConfig(event) {
    GITHUB EXPORT / IMPORT
    ════════════════════════════════════════════════════════════════════ */
 
-async function ghGet(path) {
+/* (Top-level state here uses var: init code above runs before these lines.)
+   Files in the data repo:
+   - fitness-tracker-backup.json  all exported entries (merge-only, never shrinks)
+   - settings.json                settings, with _updatedAt so the newest copy wins
+   - pending/<device>.json        auto-backup of each device's entries that are
+                                  not yet exported (rewritten after every change) */
+
+var GH_API           = 'https://api.github.com/repos/';
+var GH_BACKUP_FILE   = 'fitness-tracker-backup.json';
+var GH_SETTINGS_FILE = 'settings.json';
+var GH_PENDING_DIR   = 'pending';
+
+function ghConfigOrThrow() {
   const cfg = getGithubConfig();
   if (!cfg) throw new Error('No GitHub config');
-  const url = 'https://api.github.com/repos/' + cfg.repo + '/contents/' + path + '?t=' + Date.now();
-  const res = await fetch(url, {
-    headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github.v3+json' },
-    cache: 'no-store'
-  });
-  if (res.status === 401) throw new Error('Invalid token — reload your config file');
-  if (res.status === 403) throw new Error('Access denied — check your token has repo permissions');
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error('Data repo not found — check your config file');
-  return res.json();
+  return cfg;
 }
 
-async function ghPut(path, content, sha) {
-  const cfg = getGithubConfig();
-  const encoded = btoa(unescape(encodeURIComponent(content)));
-  const body = { message: 'Fitness Tracker sync', content: encoded };
-  if (sha) body.sha = sha;
-  const res = await fetch('https://api.github.com/repos/' + cfg.repo + '/contents/' + path, {
-    method: 'PUT',
-    headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github.v3+json',
-               'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  if (res.status === 401) throw new Error('Invalid token — reload your config file');
-  if (res.status === 403) throw new Error('Access denied — check your token has repo permissions');
-  if (res.status === 404) throw new Error('Data repo not found — check your config file');
-  if (res.status === 409) {
-    // SHA conflict — re-fetch current SHA and retry once
-    const current = await ghGet(path);
-    if (!current) throw new Error('Conflict: file disappeared during export');
-    const retryBody = { message: 'Fitness Tracker sync', content: encoded, sha: current.sha };
-    const retry = await fetch('https://api.github.com/repos/' + cfg.repo + '/contents/' + path, {
-      method: 'PUT',
-      headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github.v3+json',
-                 'Content-Type': 'application/json' },
-      body: JSON.stringify(retryBody)
-    });
-    if (!retry.ok) throw new Error('GitHub write error after retry: ' + retry.status);
-    return retry.json();
+function ghHeaders(cfg, accept) {
+  return { 'Authorization': 'Bearer ' + cfg.token, 'Accept': accept || 'application/vnd.github+json' };
+}
+
+function ghError(res) {
+  if (res.status === 401) return new Error('Invalid token — reload your config file');
+  if (res.status === 403) return new Error('Access denied — check your token can read and write the data repo');
+  if (res.status === 404) return new Error('Data repo not found — check your config file');
+  return new Error('GitHub error ' + res.status);
+}
+
+async function ghList(dir) {
+  /* List a folder in the data repo → [{ name, sha, size, type }]. Missing folder → []. */
+  const cfg = ghConfigOrThrow();
+  const res = await fetch(GH_API + cfg.repo + '/contents' + (dir ? '/' + dir : '') + '?t=' + Date.now(),
+                          { headers: ghHeaders(cfg), cache: 'no-store' });
+  if (res.status === 404) return [];
+  if (!res.ok) throw ghError(res);
+  const data = await res.json();
+  return Array.isArray(data) ? data : [];
+}
+
+async function ghFileInfo(path) {
+  /* { name, sha, size } of a file, or null if it doesn't exist. Works for any file size. */
+  const i = path.lastIndexOf('/');
+  const list = await ghList(i >= 0 ? path.slice(0, i) : '');
+  const name = path.slice(i + 1);
+  return list.find(f => f.type === 'file' && f.name === name) || null;
+}
+
+async function ghReadText(path, info) {
+  /* Read a file's text → { text, sha }; missing file → { text: null, sha: null }.
+     Uses the raw format, because the normal API returns no content for
+     files over 1 MB (the backup file grows past that). */
+  if (info === undefined) info = await ghFileInfo(path);
+  if (!info) return { text: null, sha: null };
+  const cfg = ghConfigOrThrow();
+  const res = await fetch(GH_API + cfg.repo + '/contents/' + path + '?t=' + Date.now(),
+                          { headers: ghHeaders(cfg, 'application/vnd.github.raw+json'), cache: 'no-store' });
+  if (res.status === 404) return { text: null, sha: null };
+  if (!res.ok) throw ghError(res);
+  let text = await res.text();
+  // If GitHub sent its JSON wrapper instead of the raw file, unwrap it
+  try {
+    const w = JSON.parse(text);
+    if (w && !Array.isArray(w) && w.type === 'file' && w.sha && w._links && typeof w.content === 'string') {
+      if (w.encoding !== 'base64' || (!w.content && w.size > 0)) throw new Error('Could not read ' + path + ' from GitHub');
+      text = decodeURIComponent(escape(atob(w.content.replace(/\n/g, ''))));
+    }
+  } catch (e) {
+    if (e.message.startsWith('Could not read')) throw e;
   }
-  if (!res.ok) throw new Error('GitHub write error: ' + res.status);
+  if (info.size > 0 && !text) throw new Error('Could not read ' + path + ' from GitHub');
+  return { text, sha: info.sha };
+}
+
+async function ghGetJSON(path, info) {
+  const { text, sha } = await ghReadText(path, info);
+  if (text === null || !text.trim()) return { content: null, sha };
+  return { content: JSON.parse(text), sha };
+}
+
+async function ghPut(path, content, sha, message, opts) {
+  /* Create or update a file. If GitHub's copy changed since it was read:
+     opts.onConflict === 'retry' → overwrite the latest copy;
+     otherwise → throw an error with code 'conflict' (caller re-reads and merges). */
+  opts = opts || {};
+  const cfg = ghConfigOrThrow();
+  const encoded = btoa(unescape(encodeURIComponent(content)));
+  const send = s => fetch(GH_API + cfg.repo + '/contents/' + path, {
+    method: 'PUT',
+    headers: Object.assign(ghHeaders(cfg), { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(Object.assign({ message: message || 'Fitness Tracker sync', content: encoded }, s ? { sha: s } : {}))
+  });
+  let res = await send(sha);
+  if (res.status === 409 || res.status === 422 || (res.status === 404 && sha)) {
+    if (opts.onConflict !== 'retry') {
+      const e = new Error('GitHub copy changed during sync');
+      e.code = 'conflict';
+      throw e;
+    }
+    const info = await ghFileInfo(path);
+    res = await send(info ? info.sha : null);
+  }
+  if (!res.ok) throw ghError(res);
   return res.json();
 }
 
-async function ghGetJSON(path) {
-  const data = await ghGet(path);
-  if (!data) return { content: null, sha: null };
-  const decoded = decodeURIComponent(escape(atob(data.content.replace(/\n/g,''))));
-  if (!decoded.trim()) return { content: null, sha: data.sha };
-  const content = JSON.parse(decoded);
-  return { content, sha: data.sha };
+async function ghPutJSON(path, obj, sha, message, opts) {
+  return ghPut(path, JSON.stringify(obj, null, 2), sha, message, opts);
 }
 
-async function ghPutJSON(path, obj, sha) {
-  return ghPut(path, JSON.stringify(obj, null, 2), sha);
+async function ghDelete(path, sha, message) {
+  const cfg = ghConfigOrThrow();
+  const res = await fetch(GH_API + cfg.repo + '/contents/' + path, {
+    method: 'DELETE',
+    headers: Object.assign(ghHeaders(cfg), { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ message: message || 'Fitness Tracker sync', sha })
+  });
+  if (!res.ok && res.status !== 404) throw ghError(res);
 }
+
+function isGithubLinked() {
+  /* True once this device has imported from or exported to the data repo.
+     Until then it may hold default settings, which must never overwrite GitHub's. */
+  return !!(localStorage.getItem('gh_last_import') || localStorage.getItem('gh_last_export'));
+}
+
+async function uploadSettings() {
+  /* Write settings.json unless GitHub already has a newer copy. */
+  const { content: remote, sha } = await ghGetJSON(GH_SETTINGS_FILE);
+  const localTs = db.settings && db.settings._updatedAt;
+  if (!localTs) return false; // never changed on this device: nothing to upload
+  if (remote && remote._updatedAt && remote._updatedAt > localTs) return false;
+  await ghPutJSON(GH_SETTINGS_FILE, db.settings, sha, 'Settings', { onConflict: 'retry' });
+  localStorage.setItem('gh_settings_uploaded', localTs);
+  return true;
+}
+
+function isNetworkError(err) {
+  const msg = (err && err.message ? err.message : String(err || '')).toLowerCase();
+  return !navigator.onLine || msg.includes('fetch') || msg.includes('network') || msg.includes('load failed');
+}
+
+var githubBusy = false; // a manual export or import is running
 
 async function githubExport() {
   const cfg = getGithubConfig();
   if (!cfg) { showToast('Load GitHub config first'); return; }
+  if (githubBusy) return;
+  githubBusy = true;
   showToast('Exporting...', 30000);
   try {
-    const { content: ghLogs, sha: logsSha } = await ghGetJSON('fitness-tracker-backup.json');
-    const existingIds = new Set((ghLogs || []).map(e => e.id));
-    const newLogs = db.logs.filter(e => !existingIds.has(e.id));
-    const mergedLogs = [...(ghLogs || []), ...newLogs].sort((a, b) => a.id - b.id);
-
-    // Fetch current GitHub state
-    const { content: ghSettings, sha: settingsSha } = await ghGetJSON('settings.json');
-    const settingsChanged = JSON.stringify(ghSettings) !== JSON.stringify(db.settings);
-    const anyChange = newLogs.length > 0 || settingsChanged;
-
-    if (anyChange) {
-      await ghPutJSON('fitness-tracker-backup.json', mergedLogs, logsSha);
-      if (settingsChanged) await ghPutJSON('settings.json', db.settings, settingsSha);
+    let newCount = 0, remoteIds = null;
+    // Re-read and re-merge if another device exported at the same moment
+    for (let attempt = 1; ; attempt++) {
+      const { content: ghLogsRaw, sha } = await ghGetJSON(GH_BACKUP_FILE);
+      if (ghLogsRaw && !Array.isArray(ghLogsRaw)) throw new Error('The backup file on GitHub is not in the expected format');
+      const ghLogs = ghLogsRaw || [];
+      const existingIds = new Set(ghLogs.map(e => e.id));
+      const newLogs = db.logs.filter(e => !existingIds.has(e.id));
+      if (newLogs.length === 0) { remoteIds = existingIds; break; }
+      const merged = [...ghLogs, ...newLogs].sort((a, b) => a.id - b.id);
+      try {
+        await ghPutJSON(GH_BACKUP_FILE, merged, sha,
+          'Export ' + newLogs.length + ' entr' + (newLogs.length === 1 ? 'y' : 'ies'));
+        newCount = newLogs.length;
+        remoteIds = new Set(merged.map(e => e.id));
+        break;
+      } catch (e) {
+        if (e.code !== 'conflict' || attempt >= 3) throw e;
+      }
     }
 
-    const now = new Date().toISOString();
-    localStorage.setItem('gh_last_export', now);
-    clearUnsyncedIds(); // all entries now synced to GitHub
-    updateGithubExportStatus();
-    if (!anyChange) {
-      showToast('Export complete \u2713 (no changes made)');
-    } else {
-      showToast('Export complete \u2713' + (newLogs.length ? ' (' + newLogs.length + ' new entr' + (newLogs.length === 1 ? 'y' : 'ies') + ')' : ''));
-    }
-  } catch(err) {
-    const offline = !navigator.onLine || err.message.toLowerCase().includes('fetch') || err.message.toLowerCase().includes('network');
-    showToast(offline ? 'No internet connection' : 'Export failed: ' + err.message);
+    await uploadSettings();
+
+    localStorage.setItem('gh_last_export', new Date().toISOString());
+    markSynced(remoteIds); // only entries now on GitHub
+    try { await cleanUpPendingFiles(remoteIds); } catch (e) { console.warn('Auto-backup cleanup skipped', e); }
+    scheduleAutoBackup(500); // this device's auto-backup file shrinks
+    showToast('Export complete ✓' + (newCount ? ' (' + newCount + ' new entr' + (newCount === 1 ? 'y' : 'ies') + ')' : ' (no changes made)'));
+  } catch (err) {
+    showToast(isNetworkError(err) ? 'No internet connection' : 'Export failed: ' + err.message, 4000);
     console.error(err);
+  } finally {
+    githubBusy = false;
+    updateGithubExportStatus();
+    updateBackupStatus();
+  }
+}
+
+async function cleanUpPendingFiles(remoteIds) {
+  /* Delete auto-backup files of devices that haven't saved for 30 days
+     (e.g. a wiped or replaced phone) once all their entries are exported. */
+  const own = getDeviceId() + '.json';
+  const files = (await ghList(GH_PENDING_DIR)).filter(f => f.type === 'file' && f.name.endsWith('.json') && f.name !== own);
+  for (const f of files) {
+    const { content } = await ghGetJSON(GH_PENDING_DIR + '/' + f.name, f);
+    const logs = content && Array.isArray(content.logs) ? content.logs : [];
+    const old = content && content.savedAt && (Date.now() - Date.parse(content.savedAt) > 30 * 864e5);
+    if (old && logs.every(e => remoteIds.has(e.id))) {
+      await ghDelete(GH_PENDING_DIR + '/' + f.name, f.sha, 'Remove old auto-backup (all entries exported)');
+    }
   }
 }
 
 async function githubImport() {
   const cfg = getGithubConfig();
   if (!cfg) { showToast('Load GitHub config first'); return; }
-  if (!confirm('Import from GitHub? This will merge logs and overwrite settings.')) return;
+  if (githubBusy) return;
+  if (!confirm('Import from GitHub? This adds the entries you don\'t have on this device and updates settings.')) return;
+  githubBusy = true;
   showToast('Importing...', 30000);
   try {
-    // Check repo exists
-    const repoCheck = await fetch('https://api.github.com/repos/' + cfg.repo, {
-      headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github.v3+json' }
-    });
-    if (repoCheck.status === 401) throw new Error('Invalid token — reload your config file');
-    if (repoCheck.status === 403) throw new Error('Access denied — check your token has repo permissions');
-    if (repoCheck.status === 404) throw new Error('Data repo not found — check your config file');
+    const repoCheck = await fetch(GH_API + cfg.repo, { headers: ghHeaders(cfg), cache: 'no-store' });
+    if (!repoCheck.ok) throw ghError(repoCheck);
 
-    const { content: ghLogs, sha: logsSha } = await ghGetJSON('fitness-tracker-backup.json');
+    const { content: ghLogsRaw } = await ghGetJSON(GH_BACKUP_FILE);
+    if (ghLogsRaw && !Array.isArray(ghLogsRaw)) throw new Error('The backup file on GitHub is not in the expected format');
+    const ghLogs = ghLogsRaw || [];
+    const remoteIds = new Set(ghLogs.map(e => e.id));
+    const knownIds = new Set(db.logs.map(e => e.id));
+    const added = ghLogs.filter(e => !knownIds.has(e.id));
+    added.forEach(e => knownIds.add(e.id));
 
-    let importedCount = 0;
-    if (ghLogs) {
-      const existingIds = new Set(db.logs.map(e => e.id));
-      const newLogs = ghLogs.filter(e => !existingIds.has(e.id));
-      db.logs = [...db.logs, ...newLogs].sort((a, b) => a.id - b.id);
-      importedCount = newLogs.length;
+    // Entries auto-backed up by any device but not yet exported
+    const restored = [];
+    const files = (await ghList(GH_PENDING_DIR)).filter(f => f.type === 'file' && f.name.endsWith('.json'));
+    for (const f of files) {
+      const { content } = await ghGetJSON(GH_PENDING_DIR + '/' + f.name, f);
+      (content && Array.isArray(content.logs) ? content.logs : []).forEach(e => {
+        if (e && e.id != null && !knownIds.has(e.id) && !remoteIds.has(e.id)) {
+          restored.push(e);
+          knownIds.add(e.id);
+        }
+      });
     }
 
-    const { content: ghSettings } = await ghGetJSON('settings.json');
-    if (ghSettings) db.settings = { ...db.settings, ...ghSettings };
+    // Settings: GitHub's copy wins unless this device changed its settings more recently.
+    // A device that has never synced (new or wiped) always takes GitHub's settings.
+    const { content: ghSettings } = await ghGetJSON(GH_SETTINGS_FILE);
+    let settingsApplied = false;
+    if (ghSettings && typeof ghSettings === 'object' && !Array.isArray(ghSettings)) {
+      const localTs = db.settings && db.settings._updatedAt;
+      if (!isGithubLinked() || !localTs || (ghSettings._updatedAt && ghSettings._updatedAt >= localTs)) {
+        db.settings = { ...db.settings, ...ghSettings };
+        settingsApplied = true;
+      }
+    }
 
+    db.logs = [...db.logs, ...added, ...restored].sort((a, b) => a.id - b.id);
+    lastSettingsSig = settingsSig(db.settings); // imported settings are not a local change
     rebuildCombinedLibraries();
-    saveDB();
+    if (!saveDB()) return;
+    if (restored.length) addUnsyncedIds(restored.map(e => e.id)); // still need exporting
+    if (settingsApplied && db.settings._updatedAt) localStorage.setItem('gh_settings_uploaded', db.settings._updatedAt);
+    localStorage.setItem('gh_last_import', new Date().toISOString());
     renderAll();
+    lastSettingsSig = settingsSig(db.settings);
+    scheduleAutoBackup(500);
 
-    const now = new Date().toISOString();
-    localStorage.setItem('gh_last_import', now);
-    updateGithubImportStatus();
-    showToast('Import complete \u2713' + (importedCount ? ' (' + importedCount + ' new entr' + (importedCount === 1 ? 'y' : 'ies') + ')' : ' (no changes made)'));
-  } catch(err) {
-    const offline = !navigator.onLine || err.message.toLowerCase().includes('fetch') || err.message.toLowerCase().includes('network');
-    showToast(offline ? 'No internet connection' : 'Import failed: ' + err.message);
+    const total = added.length + restored.length;
+    showToast('Import complete ✓' + (total ? ' (' + total + ' new entr' + (total === 1 ? 'y' : 'ies') + ')' : ' (no changes made)'));
+  } catch (err) {
+    showToast(isNetworkError(err) ? 'No internet connection' : 'Import failed: ' + err.message, 4000);
     console.error(err);
+  } finally {
+    githubBusy = false;
+    updateGithubImportStatus();
+    updateGithubExportStatus();
+    updateBackupStatus();
   }
+}
+
+
+/* ── Auto-backup ─────────────────────────────────────────────────────
+   A few seconds after every change, entries not yet exported are written
+   to pending/<device>.json in the data repo (and settings.json if the
+   settings changed). If the phone loses its data, Import from GitHub
+   brings them back. Exported entries are already in the backup file.
+   ─────────────────────────────────────────────────────────────────── */
+
+var autoBackupTimer   = null;
+var autoBackupRunning = false;
+var autoBackupAgain   = false;
+var autoBackupError   = null;  // message of the last failure, or null
+var storagePersisted  = null;  // true/false once the browser has answered
+
+function getDeviceId() {
+  let id = localStorage.getItem('ft_device_id');
+  if (!id) {
+    const ua = navigator.userAgent;
+    const kind = /iPhone/.test(ua) ? 'iphone' : /iPad/.test(ua) ? 'ipad' : /Android/.test(ua) ? 'android'
+               : /Mac/.test(ua) ? 'mac' : /Windows/.test(ua) ? 'windows' : 'device';
+    id = kind + '-' + Math.random().toString(36).slice(2, 8);
+    localStorage.setItem('ft_device_id', id);
+  }
+  return id;
+}
+
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36) + '.' + str.length;
+}
+
+function autoBackupState() {
+  /* What needs uploading: this device's unexported entries and/or settings. */
+  const ids = getUnsyncedIds();
+  const logs = db.logs.filter(e => ids.has(e.id)).sort((a, b) => a.id - b.id);
+  const logsSig = hashString(JSON.stringify(logs));
+  const ts = db.settings && db.settings._updatedAt;
+  return {
+    logs, logsSig,
+    logsDue: logsSig !== localStorage.getItem('gh_pending_sig'),
+    settingsDue: isGithubLinked() && !!ts && ts !== localStorage.getItem('gh_settings_uploaded')
+  };
+}
+
+function scheduleAutoBackup(delay) {
+  if (IS_TEST_MODE) return;
+  clearTimeout(autoBackupTimer);
+  autoBackupTimer = null;
+  if (getGithubConfig() && !dbLoadError) {
+    autoBackupTimer = setTimeout(runAutoBackup, delay == null ? 3000 : delay);
+  }
+  updateBackupStatus();
+}
+
+async function runAutoBackup() {
+  clearTimeout(autoBackupTimer);
+  autoBackupTimer = null;
+  if (autoBackupRunning) { autoBackupAgain = true; return; }
+  if (!getGithubConfig() || dbLoadError) { updateBackupStatus(); return; }
+  const st = autoBackupState();
+  if (!st.logsDue && !st.settingsDue) { autoBackupError = null; updateBackupStatus(); return; }
+  if (!navigator.onLine) { updateBackupStatus(); return; } // retried by the 'online' event
+  autoBackupRunning = true;
+  updateBackupStatus();
+  try {
+    if (st.logsDue) {
+      const path = GH_PENDING_DIR + '/' + getDeviceId() + '.json';
+      const res = await ghPutJSON(path,
+        { device: getDeviceId(), savedAt: new Date().toISOString(), logs: st.logs },
+        localStorage.getItem('gh_pending_sha'),
+        'Auto-backup: ' + st.logs.length + ' entr' + (st.logs.length === 1 ? 'y' : 'ies') + ' not yet exported',
+        { onConflict: 'retry' });
+      if (res && res.content && res.content.sha) localStorage.setItem('gh_pending_sha', res.content.sha);
+      localStorage.setItem('gh_pending_sig', st.logsSig);
+    }
+    if (st.settingsDue) await uploadSettings();
+    localStorage.setItem('gh_last_backup', new Date().toISOString());
+    autoBackupError = null;
+  } catch (e) {
+    autoBackupError = e.message || String(e);
+    console.warn('Auto-backup failed:', e);
+    autoBackupTimer = setTimeout(runAutoBackup, 60000); // try again in a minute
+  } finally {
+    autoBackupRunning = false;
+    if (autoBackupAgain) { autoBackupAgain = false; scheduleAutoBackup(500); }
+    updateBackupStatus();
+  }
+}
+
+function initAutoBackup() {
+  window.addEventListener('online',  () => scheduleAutoBackup(1000));
+  window.addEventListener('offline', updateBackupStatus);
+  document.addEventListener('visibilitychange', () => {
+    // Leaving the app: upload now rather than wait for the timer
+    if (document.visibilityState === 'hidden' && autoBackupTimer) runAutoBackup();
+  });
+  scheduleAutoBackup(4000);
+}
+
+function requestPersistentStorage() {
+  /* Ask the browser not to delete this app's data when the device is low on space. */
+  try {
+    if (!navigator.storage || !navigator.storage.persist) return;
+    navigator.storage.persisted()
+      .then(p => p || navigator.storage.persist())
+      .then(p => { storagePersisted = !!p; updateBackupStatus(); })
+      .catch(() => {});
+  } catch (e) { /* not supported */ }
+}
+
+function fmtBackupTime(iso) {
+  const d = new Date(iso);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+function updateBackupStatus() {
+  /* Refresh the Settings status line and the warning banner on the Log screen. */
+  const cfg = getGithubConfig();
+  const st = (cfg && !dbLoadError) ? autoBackupState() : null;
+  const due = !!st && (st.logsDue || st.settingsDue);
+  const last = localStorage.getItem('gh_last_backup');
+  const pendingCount = dbLoadError ? 0 : getUnsyncedCount();
+
+  const el = document.getElementById('github-backup-status');
+  if (el) {
+    let txt;
+    if (!cfg)                         txt = 'Off — load your config';
+    else if (due && autoBackupError)  txt = 'Failed: ' + autoBackupError;
+    else if (due && !navigator.onLine) txt = 'Waiting for internet';
+    else if (due)                     txt = 'Backing up…';
+    else                              txt = 'Up to date' + (last ? ' · ' + fmtBackupTime(last) : '');
+    if (storagePersisted === false) txt += ' · storage not protected';
+    el.textContent = txt;
+  }
+
+  const banner = document.getElementById('data-banner');
+  if (!banner) return;
+  let msg = null, btnLabel = null, btnAction = null;
+  if (dbLoadError) {
+    msg = '⚠ ' + dbLoadError;
+    if (dbUnreadableRaw) { btnLabel = 'Download a copy'; btnAction = downloadUnreadableData; }
+  } else if (!cfg && pendingCount > 0) {
+    msg = '⚠ ' + pendingCount + ' entr' + (pendingCount === 1 ? 'y isn\'t' : 'ies aren\'t') + ' backed up. Load your GitHub config in Settings.';
+    btnLabel = 'Settings';
+    btnAction = () => showScreen('settings', document.querySelector('.nav-btn[onclick*="settings"]'));
+  } else if (due && autoBackupError && !isNetworkError(autoBackupError)) {
+    msg = '⚠ Backup to GitHub failed: ' + autoBackupError;
+  } else if (due && last && Date.now() - Date.parse(last) > 24 * 3600e3) {
+    msg = '⚠ Not backed up for over a day. Connect to the internet.';
+  }
+  banner.style.display = msg ? 'block' : 'none';
+  document.getElementById('data-banner-text').textContent = msg || '';
+  const btn = document.getElementById('data-banner-btn');
+  btn.style.display = btnLabel ? 'block' : 'none';
+  btn.textContent = btnLabel || '';
+  btn.onclick = btnAction;
+}
+
+function downloadUnreadableData() {
+  const blob = new Blob([dbUnreadableRaw || ''], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'fitness-tracker-unreadable-data.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 
@@ -5750,6 +6165,9 @@ async function githubImport() {
 
 function runTests() {
   const results = [];
+  // Tests must not change the user's real data: snapshot and restore it
+  const savedUnsynced = localStorage.getItem(UNSYNCED_KEY);
+  const savedDB = localStorage.getItem(STORAGE_KEY);
 
   function test(name, fn) {
     try {
@@ -6072,6 +6490,9 @@ function runTests() {
     assertEqual(saved.logs.length, original, 'Log count mismatch after save/load');
   });
 
+  if (savedUnsynced === null) localStorage.removeItem(UNSYNCED_KEY);
+  else localStorage.setItem(UNSYNCED_KEY, savedUnsynced);
+  if (savedDB !== null) localStorage.setItem(STORAGE_KEY, savedDB);
   return results;
 }
 
@@ -6162,7 +6583,7 @@ function getMuscleWeeks() {
 }
 
 function getCurrentWeekMonday() {
-  const tp = today().split('-').map(Number);
+  const tp = logicalToday().split('-').map(Number);
   const d  = new Date(tp[0], tp[1]-1, tp[2]);
   const dow = d.getDay();
   d.setDate(d.getDate() - (dow === 0 ? 6 : dow - 1));
@@ -6173,7 +6594,7 @@ function getWeekMondayForDate(dateStr, timeStr) {
   const [h, m] = (timeStr || '12:00').split(':').map(Number);
   const tp = dateStr.split('-').map(Number);
   const d = new Date(tp[0], tp[1]-1, tp[2], h, m);
-  if (h < 3 || (h === 3 && m < 30)) d.setDate(d.getDate() - 1);
+  if (h * 60 + m < getDayStartHour() * 60) d.setDate(d.getDate() - 1);
   const dow = d.getDay();
   d.setDate(d.getDate() - (dow === 0 ? 6 : dow - 1));
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
@@ -6182,7 +6603,7 @@ function getWeekMondayForDate(dateStr, timeStr) {
 function getMuscleSetCounts(weekMonday) {
   const counts = {};
   const [y,mo,d] = weekMonday.split('-').map(Number);
-  const weekStart = new Date(y, mo-1, d, 3, 30);
+  const weekStart = new Date(y, mo-1, d, Math.floor(getDayStartHour()), Math.round((getDayStartHour() % 1) * 60));
   const weekEnd   = new Date(weekStart); weekEnd.setDate(weekEnd.getDate() + 7);
 
   db.logs.forEach(e => {
@@ -6205,7 +6626,7 @@ function getMuscleSetCounts(weekMonday) {
    group and week, ordered as the exercises appear in db.exercises. */
 function getMuscleExerciseBreakdown(weekMonday, group) {
   const [y,mo,d] = weekMonday.split('-').map(Number);
-  const weekStart = new Date(y, mo-1, d, 3, 30);
+  const weekStart = new Date(y, mo-1, d, Math.floor(getDayStartHour()), Math.round((getDayStartHour() % 1) * 60));
   const weekEnd   = new Date(weekStart); weekEnd.setDate(weekEnd.getDate() + 7);
 
   const exerciseCounts = {};
@@ -6246,6 +6667,7 @@ function renderMuscleChart() {
     'style="font-size:13px;padding:4px 8px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:inherit;"></select>' +
     '</div>',
     'chart-muscle', 'chart-muscle-empty', 'No gym entries yet');
+  if (muscleChartInstance) { muscleChartInstance.destroy(); muscleChartInstance = null; }
 
   // Populate week selector
   const sel = document.getElementById('muscle-week-sel');
@@ -6365,6 +6787,7 @@ function renderMuscleChart() {
     const reloadOnce = () => { if (reloading) return; reloading = true; window.location.reload(); };
     const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('./sw.js').then(reg => {
+      if (!reg) return;
       // When a new SW is found, skip waiting immediately
       reg.addEventListener('updatefound', () => {
         const newWorker = reg.installing;
