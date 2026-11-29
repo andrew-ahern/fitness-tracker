@@ -524,6 +524,13 @@
     "group": "Sandwich"
   },
   {
+    "name": "Costa Coffee bacon sandwich",
+    "calories": 343,
+    "protein": 18,
+    "active": true,
+    "group": "Sandwich"
+  },
+  {
     "name": "Ufit (330ml)",
     "calories": 155,
     "protein": 25,
