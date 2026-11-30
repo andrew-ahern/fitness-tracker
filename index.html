@@ -5922,6 +5922,12 @@ async function githubExport() {
       const newLogs = db.logs.filter(e => !existingIds.has(e.id));
       if (newLogs.length === 0) { remoteIds = existingIds; break; }
       const merged = [...ghLogs, ...newLogs].sort((a, b) => a.id - b.id);
+      // Safety check: every entry already on GitHub must be written back unchanged
+      const before = new Map(ghLogs.map(e => [e.id, JSON.stringify(e)]));
+      const unchanged = merged.filter(e => before.get(e.id) === JSON.stringify(e)).length;
+      if (unchanged !== before.size || merged.length !== ghLogs.length + newLogs.length) {
+        throw new Error('Safety check failed — nothing was changed on GitHub');
+      }
       try {
         await ghPutJSON(GH_BACKUP_FILE, merged, sha,
           'Export ' + newLogs.length + ' entr' + (newLogs.length === 1 ? 'y' : 'ies'));
