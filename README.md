@@ -47,7 +47,7 @@ Entries are stored in the browser on each device. Devices don't share data excep
   The config is saved in the browser, so load it once on each device. Never commit the `.txt` file to a repo.
 - **Auto-backup:** a few seconds after every change, entries not yet exported are saved to `pending/<device>.json` in the data repo, and settings to `settings.json`. Nothing to tap. If entries aren't backed up (no config, or no internet for over a day), the Log screen shows a warning.
 - **Export to GitHub:** adds new entries to `fitness-tracker-backup.json`.
-- **Import from GitHub:** adds every entry in the data repo that isn't on this device, including auto-backed-up ones not yet exported. Settings come from GitHub unless they were changed more recently on this device.
+- **Import from GitHub:** adds entries from `fitness-tracker-backup.json` that aren't on this device. On a new device, or one that lost its data, it also offers to restore entries that were auto-backed up but never exported. Settings come from GitHub unless they were changed more recently on this device.
 
 Sync only adds entries. Once an entry is in `fitness-tracker-backup.json` (exported, or imported from it), it can't be edited or deleted in the app.
 

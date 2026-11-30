@@ -1286,6 +1286,9 @@ function getChartYRange(chartId, dataVals, targetVal) {
    from GitHub all entries are correctly treated as read-only.
    ─────────────────────────────────────────────────────────────────── */
 const UNSYNCED_KEY = 'fitlog_unsynced_ids';
+// Entries imported from a backup file that may not be on GitHub yet: auto-backed up
+// and exported like unsynced ones, but not editable
+const NEEDS_BACKUP_KEY = 'fitlog_needs_backup_ids';
 
 function getUnsyncedIds() {
   /* Return a Set of entry IDs created since the last export. */
@@ -1302,6 +1305,18 @@ function addUnsyncedId(id) {
   localStorage.setItem(UNSYNCED_KEY, JSON.stringify([...ids]));
 }
 
+function getNeedsBackupIds() {
+  try { return new Set(JSON.parse(localStorage.getItem(NEEDS_BACKUP_KEY) || '[]')); }
+  catch (e) { return new Set(); }
+}
+
+function addNeedsBackupIds(ids) {
+  const set = getNeedsBackupIds();
+  ids.forEach(id => set.add(id));
+  localStorage.setItem(NEEDS_BACKUP_KEY, JSON.stringify([...set]));
+  needsBackupChecked = false;
+}
+
 function addUnsyncedIds(ids) {
   const set = getUnsyncedIds();
   ids.forEach(id => set.add(id));
@@ -1309,10 +1324,12 @@ function addUnsyncedIds(ids) {
 }
 
 function markSynced(remoteIds) {
-  /* After an export: entries now on GitHub are no longer unsynced.
-     Entries saved while the export was running stay unsynced. */
+  /* Entries now in the GitHub backup file are no longer unsynced (and so no
+     longer editable). Entries saved while an export was running stay unsynced. */
   const kept = [...getUnsyncedIds()].filter(id => !remoteIds.has(id));
   localStorage.setItem(UNSYNCED_KEY, JSON.stringify(kept));
+  const keptNB = [...getNeedsBackupIds()].filter(id => !remoteIds.has(id));
+  localStorage.setItem(NEEDS_BACKUP_KEY, JSON.stringify(keptNB));
 }
 
 function clearUnsyncedIds() {
@@ -1713,6 +1730,7 @@ async function importData(event) {
     const localIds = new Set(db.logs.map(e => e.id));
     const added = logs.filter(e => e && e.id != null && !localIds.has(e.id));
     db.logs = [...db.logs, ...added].sort((a, b) => a.id - b.id);
+    if (added.length) addNeedsBackupIds(added.map(e => e.id)); // back them up to GitHub too
     if (!Array.isArray(imported) && imported.settings && typeof imported.settings === 'object') {
       db.settings = { ...db.settings, ...imported.settings, _updatedAt: new Date().toISOString() };
     }
@@ -2260,7 +2278,12 @@ function clearAllData() {
     'This will permanently delete ALL your data including all logs and settings.\n\nThis cannot be undone. Are you sure?'
   );
   if (!ok) return;
-  localStorage.removeItem(STORAGE_KEY);
+  clearTimeout(autoBackupTimer);
+  // Start this device afresh, as if new, keeping the GitHub config. Its auto-backup
+  // on GitHub is left alone, so Import from GitHub can still bring entries back.
+  [STORAGE_KEY, UNSYNCED_KEY, NEEDS_BACKUP_KEY, 'ft_device_id', 'gh_pending_sha', 'gh_pending_sig',
+   'gh_settings_uploaded', 'gh_settings_linked', 'gh_last_backup', 'gh_last_export', 'gh_last_import',
+   'gh_declined_pending'].forEach(k => localStorage.removeItem(k));
   location.reload();
 }
 
@@ -2651,6 +2674,7 @@ if (IS_TEST_MODE) {
   loadDB();
   showTestScreen();
 } else {
+  migrateSyncState();
   loadDB();
   rebuildCombinedLibraries(); // build combined arrays from whatever is in db
   renderAll();
@@ -2780,9 +2804,8 @@ function saveWeight() {
     value: value
   });
 
+  if (!commitNewEntry(id)) return; // couldn't store it: keep the form as it is
   markSaved('weight');
-  saveDB();
-  addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('weight');
   showToast('Weight saved ✓');
   setVal('w-value', '');
@@ -3036,9 +3059,8 @@ function saveMeal() {
     totals: { calories: sum('calories'), protein: sum('protein') }
   });
 
+  if (!commitNewEntry(id)) return; // couldn't store it: keep the form as it is
   markSaved('meal');
-  saveDB();
-  addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('meal'); showToast('Meal saved ✓');
   resetMealForm();
   refreshDateTime('meal');
@@ -3085,9 +3107,8 @@ function saveCardio() {
     note: getVal('c-note') || null
   });
 
+  if (!commitNewEntry(id)) return; // couldn't store it: keep the form as it is
   markSaved('cardio');
-  saveDB();
-  addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('cardio');
   showToast('Activity saved ✓');
 
@@ -3112,9 +3133,8 @@ function saveWake() {
     time: time
   });
 
+  if (!commitNewEntry(id)) return; // couldn't store it: keep the form as it is
   markSaved('rise');
-  saveDB();
-  addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('rise');
   showToast('Rise time saved ✓');
   refreshDateTime('rise');
@@ -3137,9 +3157,8 @@ function saveNote() {
     text
   });
 
+  if (!commitNewEntry(id)) return; // couldn't store it: keep the form as it is
   markSaved('note');
-  saveDB();
-  addUnsyncedId(id); // mark as unsynced until next GitHub export
   clearDraft('note');
   setVal('n-text', '');
   refreshDateTime('note');
@@ -3568,6 +3587,17 @@ function collectMealItems(containerSelector) {
   return { items, error };
 }
 
+function commitNewEntry(id) {
+  /* Store a just-added entry. If it can't be stored, take it back out, so
+     the form keeps its contents and nothing claims to have been saved. */
+  if (!saveDB()) {
+    db.logs = db.logs.filter(e => e.id !== id);
+    return false;
+  }
+  addUnsyncedId(id); // unsynced until the next GitHub export
+  return true;
+}
+
 /* Stop a double tap on Save from creating the same entry twice */
 const lastSaveAt = {};
 function savedJustNow(type) { return Date.now() - (lastSaveAt[type] || 0) < 1500; }
@@ -3598,9 +3628,8 @@ function saveWorkout() {
 
   // Clear the draft
 
+  if (!commitNewEntry(id)) return; // couldn't store it: keep the form as it is
   markSaved('gym');
-  saveDB();
-  addUnsyncedId(id); // mark as unsynced until next GitHub export
 
   resetGymForm();
 
@@ -4170,8 +4199,9 @@ function saveEdit() {
     entry.exercises = exercises;
   }
 
-  db.logs[db.logs.indexOf(original)] = entry;
-  saveDB();
+  const idx = db.logs.indexOf(original);
+  db.logs[idx] = entry;
+  if (!saveDB()) { db.logs[idx] = original; return; } // couldn't store: keep the sheet open
   renderHistory();
   switchToViewMode();
   showToast('Saved ✓');
@@ -4179,8 +4209,9 @@ function saveEdit() {
 
 function deleteCurrentEntry() {
   if (!confirm('Delete this entry?')) return;
+  const before = db.logs;
   db.logs = db.logs.filter(e => e.id !== currentEditId);
-  saveDB();
+  if (!saveDB()) { db.logs = before; return; }
   closeSheet();
   renderHistory();
   showToast('Deleted');
@@ -5667,9 +5698,9 @@ function updateGithubImportStatus() {
 }
 
 function getUnsyncedCount() {
-  /* Entries saved on this device that are not yet exported to GitHub. */
-  const ids = getUnsyncedIds();
-  return db.logs.filter(e => ids.has(e.id)).length;
+  /* Entries on this device that are not yet exported to GitHub. */
+  const ids = getUnsyncedIds(), nb = getNeedsBackupIds();
+  return db.logs.filter(e => ids.has(e.id) || nb.has(e.id)).length;
 }
 
 function loadGithubConfig(event) {
@@ -5689,14 +5720,14 @@ function loadGithubConfig(event) {
       if (!repo || !token) { showToast('Invalid config file'); return; }
       if (localStorage.getItem('gh_repo') !== repo) {
         // Different data repo: forget what was backed up to the old one
-        ['gh_pending_sha', 'gh_pending_sig', 'gh_settings_uploaded', 'gh_last_backup',
-         'gh_last_export', 'gh_last_import'].forEach(k => localStorage.removeItem(k));
+        ['gh_pending_sha', 'gh_pending_sig', 'gh_settings_uploaded', 'gh_settings_linked',
+         'gh_last_backup', 'gh_last_export', 'gh_last_import', 'gh_declined_pending'].forEach(k => localStorage.removeItem(k));
       }
       localStorage.setItem('gh_repo',  repo);
       localStorage.setItem('gh_token', token);
       updateGithubConfigStatus();
       updateGithubExportStatus();
-      scheduleAutoBackup(500);
+      scheduleAutoBackup(500, true);
       showToast('Config loaded \u2713');
     } catch(err) {
       showToast('Error reading config: ' + err.message);
@@ -5831,20 +5862,39 @@ async function ghDelete(path, sha, message) {
   if (!res.ok && res.status !== 404) throw ghError(res);
 }
 
-function isGithubLinked() {
-  /* True once this device has imported from or exported to the data repo.
-     Until then it may hold default settings, which must never overwrite GitHub's. */
-  return !!(localStorage.getItem('gh_last_import') || localStorage.getItem('gh_last_export'));
+function migrateSyncState() {
+  /* Once, on the first launch of this version: a device that had already
+     exported or imported had its settings in sync (the old version uploaded
+     them on every export), so it counts as linked. A new device that exports
+     before importing is still kept from replacing GitHub's settings. */
+  if (localStorage.getItem('ft_sync_migrated')) return;
+  if (localStorage.getItem('gh_last_export') || localStorage.getItem('gh_last_import')) {
+    localStorage.setItem('gh_settings_linked', '1');
+  }
+  localStorage.setItem('ft_sync_migrated', '1');
+}
+
+function isSettingsLinked() {
+  /* True once this device has taken GitHub's settings (by importing) or found
+     none there. Until then its settings may be defaults, which must never
+     replace the settings on GitHub. */
+  return localStorage.getItem('gh_settings_linked') === '1' || !!localStorage.getItem('gh_last_import');
 }
 
 async function uploadSettings() {
   /* Write settings.json unless GitHub already has a newer copy. */
-  const { content: remote, sha } = await ghGetJSON(GH_SETTINGS_FILE);
   const localTs = db.settings && db.settings._updatedAt;
   if (!localTs) return false; // never changed on this device: nothing to upload
-  if (remote && remote._updatedAt && remote._updatedAt > localTs) return false;
+  const { content: remote, sha } = await ghGetJSON(GH_SETTINGS_FILE);
+  if (remote && !isSettingsLinked()) return false; // take GitHub's settings (Import) first
+  if (remote && remote._updatedAt && remote._updatedAt > localTs) {
+    // GitHub's copy is newer (changed on another device): nothing to upload
+    localStorage.setItem('gh_settings_uploaded', localTs);
+    return false;
+  }
   await ghPutJSON(GH_SETTINGS_FILE, db.settings, sha, 'Settings', { onConflict: 'retry' });
   localStorage.setItem('gh_settings_uploaded', localTs);
+  localStorage.setItem('gh_settings_linked', '1');
   return true;
 }
 
@@ -5853,7 +5903,7 @@ function isNetworkError(err) {
   return !navigator.onLine || msg.includes('fetch') || msg.includes('network') || msg.includes('load failed');
 }
 
-var githubBusy = false; // a manual export or import is running
+var githubBusy; // a manual export or import is running
 
 async function githubExport() {
   const cfg = getGithubConfig();
@@ -5888,7 +5938,7 @@ async function githubExport() {
     localStorage.setItem('gh_last_export', new Date().toISOString());
     markSynced(remoteIds); // only entries now on GitHub
     try { await cleanUpPendingFiles(remoteIds); } catch (e) { console.warn('Auto-backup cleanup skipped', e); }
-    scheduleAutoBackup(500); // this device's auto-backup file shrinks
+    scheduleAutoBackup(500, true); // this device's auto-backup file shrinks
     showToast('Export complete ✓' + (newCount ? ' (' + newCount + ' new entr' + (newCount === 1 ? 'y' : 'ies') + ')' : ' (no changes made)'));
   } catch (err) {
     showToast(isNetworkError(err) ? 'No internet connection' : 'Export failed: ' + err.message, 4000);
@@ -5934,26 +5984,43 @@ async function githubImport() {
     const added = ghLogs.filter(e => !knownIds.has(e.id));
     added.forEach(e => knownIds.add(e.id));
 
-    // Entries auto-backed up by any device but not yet exported
+    // Entries a device auto-backed up but never exported. Normally each device
+    // exports its own, so they're only offered when this device has never
+    // imported (it's new or lost its data), or when that device hasn't backed
+    // up for 14 days (it may be broken). Each device's set is confirmed, and a
+    // declined set isn't offered again unless it changes.
     const restored = [];
-    const files = (await ghList(GH_PENDING_DIR)).filter(f => f.type === 'file' && f.name.endsWith('.json'));
-    for (const f of files) {
-      const { content } = await ghGetJSON(GH_PENDING_DIR + '/' + f.name, f);
-      (content && Array.isArray(content.logs) ? content.logs : []).forEach(e => {
-        if (e && e.id != null && !knownIds.has(e.id) && !remoteIds.has(e.id)) {
-          restored.push(e);
-          knownIds.add(e.id);
-        }
-      });
+    const firstImport = !localStorage.getItem('gh_last_import');
+    let declined = [];
+    try { declined = JSON.parse(localStorage.getItem('gh_declined_pending') || '[]'); } catch (e) { declined = []; }
+    {
+      const own = getDeviceId() + '.json';
+      const files = (await ghList(GH_PENDING_DIR)).filter(f => f.type === 'file' && f.name.endsWith('.json') && f.name !== own);
+      for (const f of files) {
+        if (!firstImport && declined.includes(f.sha)) continue;
+        const { content } = await ghGetJSON(GH_PENDING_DIR + '/' + f.name, f);
+        const quiet = content && content.savedAt && (Date.now() - Date.parse(content.savedAt) > 14 * 864e5);
+        if (!firstImport && !quiet) continue;
+        const logs = (content && Array.isArray(content.logs) ? content.logs : [])
+          .filter(e => e && e.id != null && !knownIds.has(e.id) && !remoteIds.has(e.id));
+        if (!logs.length) continue;
+        const when = content.savedAt ? new Date(content.savedAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'unknown';
+        const ok = confirm('Restore ' + logs.length + ' entr' + (logs.length === 1 ? 'y' : 'ies') + ' that device "' +
+          (content.device || f.name.replace('.json', '')) + '" backed up (last ' + when + ') but never exported?\n\n' +
+          'Choose OK only if that device lost its data or is no longer used. Otherwise it will export them itself.');
+        if (!ok) { declined.push(f.sha); continue; }
+        logs.forEach(e => { restored.push(e); knownIds.add(e.id); });
+      }
     }
+    localStorage.setItem('gh_declined_pending', JSON.stringify(declined.slice(-50)));
 
     // Settings: GitHub's copy wins unless this device changed its settings more recently.
-    // A device that has never synced (new or wiped) always takes GitHub's settings.
+    // A device that has never imported (new or wiped) always takes GitHub's settings.
     const { content: ghSettings } = await ghGetJSON(GH_SETTINGS_FILE);
     let settingsApplied = false;
     if (ghSettings && typeof ghSettings === 'object' && !Array.isArray(ghSettings)) {
       const localTs = db.settings && db.settings._updatedAt;
-      if (!isGithubLinked() || !localTs || (ghSettings._updatedAt && ghSettings._updatedAt >= localTs)) {
+      if (!isSettingsLinked() || !localTs || (ghSettings._updatedAt && ghSettings._updatedAt >= localTs)) {
         db.settings = { ...db.settings, ...ghSettings };
         settingsApplied = true;
       }
@@ -5963,12 +6030,14 @@ async function githubImport() {
     lastSettingsSig = settingsSig(db.settings); // imported settings are not a local change
     rebuildCombinedLibraries();
     if (!saveDB()) return;
+    markSynced(remoteIds); // entries in the GitHub backup file can no longer be edited here
     if (restored.length) addUnsyncedIds(restored.map(e => e.id)); // still need exporting
     if (settingsApplied && db.settings._updatedAt) localStorage.setItem('gh_settings_uploaded', db.settings._updatedAt);
+    localStorage.setItem('gh_settings_linked', '1');
     localStorage.setItem('gh_last_import', new Date().toISOString());
     renderAll();
     lastSettingsSig = settingsSig(db.settings);
-    scheduleAutoBackup(500);
+    scheduleAutoBackup(500, true);
 
     const total = added.length + restored.length;
     showToast('Import complete ✓' + (total ? ' (' + total + ' new entr' + (total === 1 ? 'y' : 'ies') + ')' : ' (no changes made)'));
@@ -5991,11 +6060,15 @@ async function githubImport() {
    brings them back. Exported entries are already in the backup file.
    ─────────────────────────────────────────────────────────────────── */
 
-var autoBackupTimer   = null;
-var autoBackupRunning = false;
-var autoBackupAgain   = false;
-var autoBackupError   = null;  // message of the last failure, or null
-var storagePersisted  = null;  // true/false once the browser has answered
+// Declared without values: startup code above has already run and may have set them
+var autoBackupTimer;     // pending timer
+var autoBackupRunning;   // an upload is in progress
+var autoBackupAgain;     // a change arrived during an upload
+var autoBackupError;     // message of the last failure
+var autoBackupFailures;  // consecutive failures, for backing off
+var autoBackupRetryAt;   // after a failure, don't retry before this time (ms)
+var needsBackupChecked;  // file-imported entries already checked against GitHub
+var storagePersisted;    // true/false once the browser has answered
 
 function getDeviceId() {
   let id = localStorage.getItem('ft_device_id');
@@ -6017,23 +6090,28 @@ function hashString(str) {
 
 function autoBackupState() {
   /* What needs uploading: this device's unexported entries and/or settings. */
-  const ids = getUnsyncedIds();
-  const logs = db.logs.filter(e => ids.has(e.id)).sort((a, b) => a.id - b.id);
+  const ids = getUnsyncedIds(), nb = getNeedsBackupIds();
+  const logs = db.logs.filter(e => ids.has(e.id) || nb.has(e.id)).sort((a, b) => a.id - b.id);
   const logsSig = hashString(JSON.stringify(logs));
   const ts = db.settings && db.settings._updatedAt;
   return {
     logs, logsSig,
     logsDue: logsSig !== localStorage.getItem('gh_pending_sig'),
-    settingsDue: isGithubLinked() && !!ts && ts !== localStorage.getItem('gh_settings_uploaded')
+    settingsDue: isSettingsLinked() && !!ts && ts !== localStorage.getItem('gh_settings_uploaded')
   };
 }
 
-function scheduleAutoBackup(delay) {
+function scheduleAutoBackup(delay, force) {
+  /* Upload soon. After a failure, wait out the back-off unless forced
+     (back online, new config, or a successful export/import). */
   if (IS_TEST_MODE) return;
   clearTimeout(autoBackupTimer);
   autoBackupTimer = null;
+  if (force) autoBackupRetryAt = 0;
   if (getGithubConfig() && !dbLoadError) {
-    autoBackupTimer = setTimeout(runAutoBackup, delay == null ? 3000 : delay);
+    let wait = delay == null ? 3000 : delay;
+    if (autoBackupRetryAt) wait = Math.max(wait, autoBackupRetryAt - Date.now());
+    autoBackupTimer = setTimeout(runAutoBackup, wait);
   }
   updateBackupStatus();
 }
@@ -6043,12 +6121,19 @@ async function runAutoBackup() {
   autoBackupTimer = null;
   if (autoBackupRunning) { autoBackupAgain = true; return; }
   if (!getGithubConfig() || dbLoadError) { updateBackupStatus(); return; }
-  const st = autoBackupState();
+  let st = autoBackupState();
   if (!st.logsDue && !st.settingsDue) { autoBackupError = null; updateBackupStatus(); return; }
   if (!navigator.onLine) { updateBackupStatus(); return; } // retried by the 'online' event
   autoBackupRunning = true;
   updateBackupStatus();
   try {
+    if (getNeedsBackupIds().size && !needsBackupChecked) {
+      // Entries imported from a file: skip those already in the GitHub backup file
+      const { content } = await ghGetJSON(GH_BACKUP_FILE);
+      if (Array.isArray(content)) markSynced(new Set(content.map(e => e.id)));
+      needsBackupChecked = true;
+      st = autoBackupState();
+    }
     if (st.logsDue) {
       const path = GH_PENDING_DIR + '/' + getDeviceId() + '.json';
       const res = await ghPutJSON(path,
@@ -6062,19 +6147,25 @@ async function runAutoBackup() {
     if (st.settingsDue) await uploadSettings();
     localStorage.setItem('gh_last_backup', new Date().toISOString());
     autoBackupError = null;
+    autoBackupFailures = 0;
+    autoBackupRetryAt = 0;
   } catch (e) {
     autoBackupError = e.message || String(e);
     console.warn('Auto-backup failed:', e);
-    autoBackupTimer = setTimeout(runAutoBackup, 60000); // try again in a minute
+    // Try again in 1, 2, 4 … up to 10 minutes
+    autoBackupFailures = (autoBackupFailures || 0) + 1;
+    const wait = Math.min(600000, 60000 * Math.pow(2, autoBackupFailures - 1));
+    autoBackupRetryAt = Date.now() + wait;
+    autoBackupTimer = setTimeout(runAutoBackup, wait);
   } finally {
     autoBackupRunning = false;
-    if (autoBackupAgain) { autoBackupAgain = false; scheduleAutoBackup(500); }
+    if (autoBackupAgain) { autoBackupAgain = false; if (!autoBackupError) scheduleAutoBackup(500); }
     updateBackupStatus();
   }
 }
 
 function initAutoBackup() {
-  window.addEventListener('online',  () => scheduleAutoBackup(1000));
+  window.addEventListener('online',  () => scheduleAutoBackup(1000, true));
   window.addEventListener('offline', updateBackupStatus);
   document.addEventListener('visibilitychange', () => {
     // Leaving the app: upload now rather than wait for the timer
