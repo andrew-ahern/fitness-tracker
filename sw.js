@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ft-v304';
+const CACHE_NAME = 'ft-v305';
 const APP_SHELL = [
   './index.html',
   './manifest.json',
