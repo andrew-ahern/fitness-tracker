@@ -53,10 +53,26 @@
     "active": true
   },
   {
+    "name": "Dips",
+    "params": [
+      {
+        "name": "variant",
+        "type": "select",
+        "options": [
+          "Chest",
+          "Triceps",
+          "Rings"
+        ]
+      }
+    ],
+    "group": "Chest",
+    "active": true
+  },
+  {
     "name": "Chest dip",
     "params": [],
     "group": "Chest",
-    "active": true
+    "active": false
   },
   {
     "name": "Push-up",
@@ -93,7 +109,7 @@
     "name": "Triceps dip",
     "params": [],
     "group": "Triceps",
-    "active": true
+    "active": false
   },
   {
     "name": "Overhead triceps extension",
